@@ -1,0 +1,74 @@
+# FlowForge AI
+
+Module 1 implements account access. The React frontend follows the approved Login and Sign-up mockups in [Documentation](Documentation). The Spring Boot core stores accounts, consent, and sessions in PostgreSQL.
+
+Module 2 adds the protected workspace. Open **My Workflows** after signing in to create, search, filter, edit, and delete drafts. PostgreSQL stores the workflows and supplies the status counts for the signed-in account.
+
+Module 3 adds the **Visual Workflow Builder**. Use **Open Builder** in My Workflows to add, configure, and connect steps. Save a draft to persist its steps and positions. Validation checks required configuration and graph structure. Activating a valid saved draft creates a new approved version. Later edits stay in the draft until the next activation.
+
+Module 4 adds **Executions**. Drag an activity’s green **Success** or red **Failure** handle to a downstream activity. Select an arrow and use **Remove connection** or press **Delete** to remove the connection. Select a card and use its trash button or press **Delete** to remove that activity and its connections. A published version can run on demand with **Run Now**, or on a daily or weekly schedule set in **Trigger Settings**. Execution History shows stored run statuses, and Run Details shows the approved graph, outputs, and attempts.
+
+## Run locally on Windows
+
+Use Node.js 24, a Java 21 or newer JDK, and a running PostgreSQL server. The backend targets Java 21 and includes a Maven Wrapper.
+
+1. From the project root, copy `.env.example` to `.env` and set a local database password. Never commit `.env`.
+2. Use one database setup:
+   - **Docker Desktop:** Start Docker Desktop, then run `docker compose up -d postgres` from the project root.
+   - **Existing PostgreSQL via pgAdmin:** Connect pgAdmin to your PostgreSQL server. Create an empty `flowforge` database owned by an application role. Set `POSTGRES_USER` and `POSTGRES_PASSWORD` in `.env` to that role’s credentials. Set `POSTGRES_PORT` if the server uses a different port, or set `FLOWFORGE_DB_URL` to a custom JDBC URL. Flyway creates the application tables at startup.
+3. Start the backend in one PowerShell window:
+
+   ```powershell
+   Set-Location backend
+   .\mvnw.cmd -pl core spring-boot:run
+   ```
+
+   In IntelliJ, open `backend`, set the Project SDK to your Java JDK, reload Maven, and run `FlowForgeApplication`. The backend reads the project-root `.env` when started from `backend` or `backend/core`.
+
+4. Start the frontend in another PowerShell window:
+
+   ```powershell
+   Set-Location frontend
+   npm.cmd ci
+   npm.cmd run dev
+   ```
+
+Open [the local Login page](http://localhost:5173/login). Vite proxies the login APIs and Google callback to the backend, so the browser uses a single origin. The local configuration serves HTTP on loopback. Use HTTPS and secure cookies for hosted access.
+
+If port 5173 is occupied, pick a free port with `npm.cmd run dev -- --port 5174`, set `FLOWFORGE_PUBLIC_ORIGIN=http://localhost:5174` in `.env`, and use the same port in the Google redirect URI if applicable. To change the backend port, set `FLOWFORGE_PORT` in `.env` and point `FLOWFORGE_BACKEND_ORIGIN` in the frontend terminal at the matching backend URL.
+
+## Authentication configuration
+
+| Setting | Behavior |
+|---|---|
+| Email and password | Sign-up stores full name, unique normalized email, an Argon2id password hash, and the accepted policy version and time. Log in, access the protected dashboard, and log out using a PostgreSQL-backed session. |
+| Google sign-in | In an OpenID Connect web client, add `http://localhost:5173/login/oauth2/code/google` as the local redirect URI. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Restart the backend. A new Google user accepts FlowForge’s policies before account creation. Starting from Login returns the user to a short consent screen after Google verifies their identity. An existing password account continues to use its existing sign-in method. Set the hosted HTTPS origin and register its corresponding redirect URI for deployment. |
+| Password recovery | Set `RESEND_API_KEY` and `FLOWFORGE_RESET_FROM` using a sender configured in Resend. Reset links expire after 30 minutes, can be used once, and revoke current sessions after a successful reset. |
+| Terms and Privacy | The default policy version is a local preview. Set the published HTTPS URLs in `FLOWFORGE_TERMS_URL` and `FLOWFORGE_PRIVACY_URL`, and set their revision in `FLOWFORGE_POLICY_VERSION` before hosting. |
+
+When Google or Resend configuration is missing, the corresponding control displays a configuration message. Use the provider dashboards for live credentials and keep them in the local environment or a hosted secret store.
+
+## Workflow execution
+
+API Call activities send requests to configured public HTTPS hosts. JSONPlaceholder is available by default. Set `FLOWFORGE_HTTP_ALLOWED_HOSTS` to a comma-separated list to enable other hosts, then restart the backend. The runner records bounded response previews and retries transient GET and HEAD failures up to twice before taking a Failure branch.
+
+Schedules launch the approved version while the backend is running. Activating a Manual version removes that workflow’s schedule. Each scheduled occurrence is claimed once, and an overlapping occurrence is recorded as skipped. A failure-handling branch can finish successfully while the run still shows the original step failure. Resume a failed GET or HEAD step from Run Details to keep prior successful steps and their results.
+
+Connect `API Call → AI Summary → Send Email` with green Success arrows. In each receiving activity, use **Source output** to select the directly connected activity whose saved output preview it should use. Connect a separate **Send Email** step to the API Call's red Failure arrow and enable **Include failure details** to send an alert if the API call fails.
+
+- **AI Summary** sends the selected output preview and the optional summary instructions to the configured provider. OpenAI is the default. Set `OPENAI_API_KEY` for OpenAI. The default model is `gpt-5.4-mini` and can be overridden with `FLOWFORGE_OPENAI_MODEL`.
+- To run **AI Summary** locally, start Ollama on the same computer as the backend and download the model with `ollama pull qwen2.5:1.5b`. Set `FLOWFORGE_AI_SUMMARY_PROVIDER=ollama` and restart FlowForge. The backend uses the Ollama Responses API on `127.0.0.1:11434`. Ollama 0.13.3 or newer supports this endpoint. `FLOWFORGE_OLLAMA_MODEL` defaults to `qwen2.5:1.5b` and can point to another downloaded local model. Local inference uses the computer's resources and requires no API key.
+- **Send Email** uses Resend. Set `FLOWFORGE_WORKFLOW_EMAIL_FROM` to a sender verified in Resend and set `RESEND_API_KEY`. To use a separate key for workflow delivery, set `FLOWFORGE_WORKFLOW_RESEND_API_KEY`. Run Details records the provider's acceptance receipt. Inbox delivery is tracked by the email provider.
+- Restart the backend after updating its environment. Builder validation reports missing provider configuration. Activate the saved draft after validation, then use **Run Now** to test it with a recipient you control.
+
+Connect `API Call → Data Process → Condition` to filter and route a JSON response. Choose **Source output** on each step.
+
+- **Data Process** keeps up to 20 fields and can rename each one. For example, map `/userId` to `authorId` and keep `/title` as `title`. Use `/items/0/id` for an array entry, `~1` for a slash in a field name, and `~0` for a tilde. To keep the whole output in a field, use `$` and give the field an output name. The source needs complete JSON, and the result is a JSON object with the selected values.
+- **Condition** compares a field such as `/authorId` with a number, text, or Boolean value. Numbers also support greater-than and less-than comparisons. A valid result takes the matching **True** or **False** path. Missing fields and values of the wrong type fail the step. Run Details shows the saved result or error.
+- To join both paths, connect them to the same step. It runs once after the selected predecessors meet their required outcomes. If the shared step needs source output, connect an earlier step whose output is available on both routes.
+
+## Verify
+
+- In `frontend`, run `npm.cmd run build` to type-check and build the production UI.
+- Run the backend integration tests against a **separate test database**, with `FLOWFORGE_TEST_DB_URL`, `FLOWFORGE_TEST_DB_USER`, and `FLOWFORGE_TEST_DB_PASSWORD` set. Use `.\mvnw.cmd test` from `backend`. The tests cover account access, draft versioning, ownership, scheduled and manual execution, both outcomes, retries, cancellation, and resumption. Workflow tests simulate HTTP, OpenAI, and Resend responses.
+- With provider credentials configured, verify live account creation/sign-in through Google and delivery of a reset message to a test inbox.

@@ -1,0 +1,439 @@
+package com.flowforgeai.workflow;
+
+import java.net.CookieManager;
+import java.net.CookiePolicy;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.DayOfWeek;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.restclient.RestClientCustomizer;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.http.client.MockClientHttpResponse;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "flowforge.auth.secure-cookies=false", "flowforge.auth.policy-version=test-version",
+        "flowforge.workflow.poll-ms=100", "flowforge.workflow.retry-delay-seconds=1",
+        "flowforge.workflow.ai-summary-provider=openai",
+        "flowforge.workflow.openai-key=test-openai", "flowforge.workflow.openai-model=test-summary-model",
+        "flowforge.workflow.resend-key=", "flowforge.workflow.resend-fallback-key=test-resend",
+        "flowforge.workflow.email-from=workflow@example.com"
+})
+class ExecutionAccessTest {
+    private static final JsonMapper JSON = new JsonMapper();
+    private static final String PASSWORD = "Q7!cloudP";
+    private static final String FIRST_POST = "https://jsonplaceholder.typicode.com/posts/1";
+    private static final String MISSING_POST = "https://jsonplaceholder.typicode.com/posts/999999";
+    private static final String POST_JSON = "{\"id\":1,\"title\":\"First post\",\"body\":\"Sample post text\"}";
+    @LocalServerPort int port;
+    @Autowired JdbcClient jdbc;
+    @Autowired AtomicBoolean providerRecovered;
+    @Autowired BlockingQueue<ProviderRequest> providerRequests;
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> System.getenv("FLOWFORGE_TEST_DB_URL"));
+        registry.add("spring.datasource.username", () -> System.getenv("FLOWFORGE_TEST_DB_USER"));
+        registry.add("spring.datasource.password", () -> System.getenv("FLOWFORGE_TEST_DB_PASSWORD"));
+    }
+
+    @Test
+    void summaryAndEmailUseTheSelectedOutcomeAndApprovedStepOutput() throws Exception {
+        providerRequests.clear();
+        providerRecovered.set(false);
+        Browser owner = authenticated("Provider Flow Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Sales Summary Delivery"), 201);
+        String resource = "/api/workflows/" + created.path("id").asText();
+        UUID source = UUID.randomUUID();
+        UUID summary = UUID.randomUUID();
+        UUID delivery = UUID.randomUUID();
+        UUID alert = UUID.randomUUID();
+        var summaryStep = providerStep(summary, "AI_SUMMARY", Map.of("name", "Summarize Sales",
+                "sourceStepId", source, "instructions", "Highlight the important sales figures."));
+        var deliveryStep = providerStep(delivery, "SEND_EMAIL", Map.of("name", "Send Summary", "sourceStepId", summary,
+                "recipient", "manager@example.com", "subject", "Sales report", "message", "Today's report"));
+        var alertStep = providerStep(alert, "SEND_EMAIL", Map.of("name", "Send Alert", "includeFailureDetails", true,
+                "recipient", "manager@example.com", "subject", "Sales feed failed"));
+        var edges = List.of(Map.of("from", source, "to", summary, "outcome", "SUCCESS"),
+                Map.of("from", summary, "to", delivery, "outcome", "SUCCESS"),
+                Map.of("from", source, "to", alert, "outcome", "FAILURE"));
+        var definition = Map.of("nodes", List.of(apiStep(source, "Fetch Sales", FIRST_POST, 24, 24), summaryStep, deliveryStep, alertStep),
+                "edges", edges);
+        var invalid = Map.of("nodes", definition.get("nodes"), "edges", edges.subList(1, 3));
+        var rejected = owner.json("POST", resource + "/validate", invalid, 200);
+        assertThat(rejected.path("valid").asBoolean()).isFalse();
+        assertThat(rejected.path("issues").toString()).contains(summary.toString(), "sourceStepId");
+
+        assertThat(owner.json("POST", resource + "/validate", definition, 200).path("valid").asBoolean()).isTrue();
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition", definition), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        assertThat(providerRequests).isEmpty();
+        String first = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        var succeeded = await(owner, first, "SUCCEEDED");
+        assertThat(activity(succeeded, summary).path("outputPreview").asText()).isEqualTo("Sales summary from the API.");
+        assertThat(activity(succeeded, delivery).path("outputPreview").asText()).contains("simulated-message-id");
+        assertThat(activity(succeeded, alert).path("status").asText()).isEqualTo("SKIPPED");
+        var summaryRequest = providerRequests.remove();
+        assertThat(summaryRequest.uri()).isEqualTo(URI.create("https://api.openai.com/v1/responses"));
+        assertThat(summaryRequest.authorization()).isEqualTo("Bearer test-openai");
+        assertThat(summaryRequest.body().path("model").asText()).isEqualTo("test-summary-model");
+        assertThat(summaryRequest.body().path("store").asBoolean(true)).isFalse();
+        assertThat(summaryRequest.body().path("input").asText()).isEqualTo(POST_JSON);
+        assertThat(summaryRequest.body().path("instructions").asText()).contains("Highlight the important sales figures.");
+        var emailRequest = providerRequests.remove();
+        assertThat(emailRequest.uri()).isEqualTo(URI.create("https://api.resend.com/emails"));
+        assertThat(emailRequest.authorization()).isEqualTo("Bearer test-resend");
+        assertThat(emailRequest.idempotencyKey()).isEqualTo("flowforge/" + first + "/" + delivery);
+        assertThat(emailRequest.body().path("from").asText()).isEqualTo("workflow@example.com");
+        assertThat(emailRequest.body().path("to").get(0).asText()).isEqualTo("manager@example.com");
+        assertThat(emailRequest.body().path("subject").asText()).isEqualTo("Sales report");
+        assertThat(emailRequest.body().path("text").asText()).isEqualTo("Today's report\n\nSales summary from the API.");
+        assertThat(providerRequests).isEmpty();
+
+        var failing = Map.of("nodes", List.of(apiStep(source, "Fetch Sales", MISSING_POST, 24, 24), summaryStep, deliveryStep, alertStep),
+                "edges", edges);
+        owner.json("PUT", resource + "/draft", Map.of("revision", 1, "definition", failing), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 2), 200);
+        String second = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        var failed = await(owner, second, "FAILED");
+        assertThat(activity(failed, source).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(activity(failed, source).path("responseStatus").asInt()).isEqualTo(404);
+        assertThat(activity(failed, summary).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(failed, delivery).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(failed, alert).path("status").asText()).isEqualTo("SUCCEEDED");
+        var alertRequest = providerRequests.remove();
+        assertThat(alertRequest.idempotencyKey()).isEqualTo("flowforge/" + second + "/" + alert);
+        assertThat(alertRequest.body().path("subject").asText()).isEqualTo("Sales feed failed");
+        assertThat(alertRequest.body().path("text").asText()).contains("Fetch Sales", "API returned HTTP 404.");
+        assertThat(providerRequests).isEmpty();
+    }
+
+    @Test
+    void dataProcessAndConditionKeepTypedOutputAndJoinOnlyTheSelectedRoute() throws Exception {
+        Browser owner = authenticated("Condition Flow Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Post Decisions"), 201);
+        String resource = "/api/workflows/" + created.path("id").asText();
+        UUID source = UUID.randomUUID();
+        UUID mapping = UUID.randomUUID();
+        UUID condition = UUID.randomUUID();
+        UUID whenTrue = UUID.randomUUID();
+        UUID whenFalse = UUID.randomUUID();
+        UUID join = UUID.randomUUID();
+        var sourceStep = step(source, "Fetch Post", "/decision-source", 24, 24);
+        var mapped = providerStep(mapping, "DATA_PROCESS", Map.of("name", "Keep Post Fields", "sourceStepId", source,
+                "mappings", List.of(Map.of("path", "/post/id", "name", "postId"), Map.of("path", "/post/title"),
+                        Map.of("path", "/post/tags/0", "name", "firstTag"), Map.of("path", "/post/a~1b", "name", "flagged"),
+                        Map.of("path", "/post/nullable"))));
+        var trueStep = step(whenTrue, "True Route", "/true-route", 480, 24);
+        var falseStep = step(whenFalse, "False Route", "/false-route", 480, 144);
+        var sharedStep = providerStep(join, "DATA_PROCESS", Map.of("name", "Shared Next Step", "sourceStepId", mapping,
+                "mappings", List.of(Map.of("path", "/title"))));
+        var edges = List.of(edge(source, mapping, "SUCCESS"), edge(mapping, condition, "SUCCESS"), edge(condition, whenTrue, "TRUE"),
+                edge(condition, whenFalse, "FALSE"), edge(mapping, whenTrue, "SUCCESS"),
+                edge(whenTrue, join, "SUCCESS"), edge(whenFalse, join, "SUCCESS"), edge(mapping, join, "SUCCESS"));
+        var trueRule = numberRule(condition, mapping, "/postId", "0");
+        var trueNodes = List.of(sourceStep, mapped, trueRule, trueStep, falseStep, sharedStep);
+        var definition = Map.of("nodes", trueNodes, "edges", edges);
+        var branchOnlySource = providerStep(join, "DATA_PROCESS", Map.of("name", "Shared Next Step", "sourceStepId", whenTrue,
+                "mappings", List.of(Map.of("path", "/stub"))));
+        var invalidSource = owner.json("POST", resource + "/validate", Map.of("nodes",
+                List.of(sourceStep, mapped, trueRule, trueStep, falseStep, branchOnlySource), "edges", edges), 200);
+        assertThat(invalidSource.path("valid").asBoolean()).isFalse();
+        assertThat(invalidSource.path("issues").toString()).contains("available on every route");
+
+        var invalidEdge = owner.json("POST", resource + "/validate", Map.of("nodes", trueNodes, "edges",
+                List.of(edge(condition, whenTrue, "SUCCESS"))), 200);
+        assertThat(invalidEdge.path("issues").toString()).contains("Use True or False");
+        var invalidConfig = owner.json("POST", resource + "/validate", Map.of("nodes", List.of(sourceStep,
+                providerStep(mapping, "DATA_PROCESS", Map.of("name", "Duplicate Fields", "sourceStepId", source,
+                        "mappings", List.of(Map.of("path", "/post/id", "name", "x"), Map.of("path", "/post/title", "name", "x")))),
+                numberRule(condition, mapping, "/x", "abc")), "edges", edges.subList(0, 2)), 200);
+        assertThat(invalidConfig.path("issues").toString()).contains("mappings.1.name", "rule.value");
+
+        var succeeded = saveActivateAndRun(owner, resource, 0, definition, "SUCCEEDED");
+        var output = JSON.readTree(activity(succeeded, mapping).path("outputPreview").asText());
+        assertThat(output).isEqualTo(JSON.readTree("""
+                {"postId":1,"title":"First post","firstTag":"news","flagged":true,"nullable":null}
+                """));
+        assertThat(activity(succeeded, mapping).path("responseStatus").isNull()).isTrue();
+        assertThat(activity(succeeded, condition).path("outputPreview").asText()).isEqualTo("true");
+        assertThat(activity(succeeded, whenTrue).path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(activity(succeeded, whenFalse).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(succeeded, join).path("attemptCount").asInt()).isEqualTo(1);
+
+        var falseRule = numberRule(condition, mapping, "/postId", "1");
+        var falseRun = saveActivateAndRun(owner, resource, 1,
+                Map.of("nodes", List.of(sourceStep, mapped, falseRule, trueStep, falseStep, sharedStep), "edges", edges), "SUCCEEDED");
+        assertThat(activity(falseRun, condition).path("outputPreview").asText()).isEqualTo("false");
+        assertThat(activity(falseRun, whenTrue).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(falseRun, whenFalse).path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(activity(falseRun, join).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(activity(falseRun, join).path("outputPreview").asText()).isEqualTo("{\"title\":\"First post\"}");
+
+        var badType = numberRule(condition, mapping, "/title", "0");
+        var badRun = saveActivateAndRun(owner, resource, 2,
+                Map.of("nodes", List.of(sourceStep, mapped, badType, trueStep, falseStep, sharedStep), "edges", edges), "FAILED");
+        assertThat(activity(badRun, condition).path("detail").asText()).contains("expected a number at /title");
+        for (UUID step : List.of(whenTrue, whenFalse, join)) assertThat(activity(badRun, step).path("status").asText()).isEqualTo("SKIPPED");
+
+        var missing = numberRule(condition, mapping, "/missing", "0");
+        var missingRun = saveActivateAndRun(owner, resource, 3,
+                Map.of("nodes", List.of(sourceStep, mapped, missing, trueStep, falseStep, sharedStep), "edges", edges), "FAILED");
+        assertThat(activity(missingRun, condition).path("detail").asText()).contains("missing the field /missing");
+        assertThat(activity(missingRun, join).path("attemptCount").asInt()).isZero();
+
+        var failedPath = apiStep(whenTrue, "True Route", MISSING_POST, 480, 24);
+        var failedBranch = saveActivateAndRun(owner, resource, 4,
+                Map.of("nodes", List.of(sourceStep, mapped, trueRule, failedPath, falseStep, sharedStep), "edges", edges), "FAILED");
+        assertThat(activity(failedBranch, whenTrue).path("status").asText()).isEqualTo("FAILED");
+        assertThat(activity(failedBranch, join).path("status").asText()).isEqualTo("SKIPPED");
+    }
+
+    private JsonNode saveActivateAndRun(Browser owner, String resource, int revision, Map<String, ?> definition, String status) throws Exception {
+        owner.json("PUT", resource + "/draft", Map.of("revision", revision, "definition", definition), 200);
+        var validation = owner.json("POST", resource + "/validate", definition, 200);
+        assertThat(validation.path("valid").asBoolean()).as("%s", validation).isTrue();
+        owner.json("POST", resource + "/activate", Map.of("revision", revision + 1), 200);
+        String run = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        return await(owner, run, status);
+    }
+
+    private static Map<String, Object> numberRule(UUID id, UUID source, String field, String threshold) {
+        return providerStep(id, "CONDITION", Map.of("name", "Check Post", "sourceStepId", source,
+                "rule", Map.of("path", field, "valueType", "NUMBER", "operator", "GT", "value", threshold)));
+    }
+
+    private static Map<String, Object> edge(UUID from, UUID to, String outcome) {
+        return Map.of("from", from, "to", to, "outcome", outcome);
+    }
+
+    @Test
+    void manualAndScheduledRunsUseApprovedGraphsAndRouteOutcomes() throws Exception {
+        Browser owner = authenticated("Execution Owner");
+        Browser other = authenticated("Second Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Sales Workflow"), 201);
+        UUID workflow = UUID.fromString(created.path("id").asText());
+        String resource = "/api/workflows/" + workflow;
+        assertThat(owner.request("POST", resource + "/run", null, null).statusCode()).isEqualTo(409);
+        UUID primary = UUID.randomUUID();
+        UUID summary = UUID.randomUUID();
+        UUID alert = UUID.randomUUID();
+        var edges = List.of(Map.of("from", primary, "to", summary, "outcome", "SUCCESS"),
+                Map.of("from", primary, "to", alert, "outcome", "FAILURE"));
+        var normal = Map.of("nodes", List.of(step(primary, "Fetch Sales", "/source", 24, 24),
+                step(summary, "Summary Route", "/summary", 260, 24), step(alert, "Alert Route", "/alert", 260, 135)), "edges", edges);
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition", normal), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        String first = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        var success = await(owner, first, "SUCCEEDED");
+        assertThat(success.path("run").path("version").asInt()).isEqualTo(1);
+        assertThat(activity(success, summary).path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(activity(success, alert).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(success, primary).path("outputPreview").asText()).contains("stub");
+        assertThat(other.request("GET", "/api/executions/" + first, null, null).statusCode()).isEqualTo(404);
+        assertThat(other.request("POST", resource + "/run", null, null).statusCode()).isEqualTo(404);
+        assertThat(other.json("GET", "/api/executions", null, 200).path("total").asInt()).isZero();
+
+        var failing = Map.of("nodes", List.of(step(primary, "Fetch Sales", "/transient", 24, 24),
+                step(summary, "Summary Route", "/summary", 260, 24), step(alert, "Alert Route", "/alert", 260, 135)), "edges", edges,
+                "trigger", Map.of("mode", "SCHEDULED", "frequency", "DAILY", "time", "09:00", "timeZone", "Asia/Kolkata"));
+        var preview = owner.json("POST", resource + "/validate", failing, 200);
+        assertThat(preview.path("valid").asBoolean()).isTrue();
+        assertThat(Instant.parse(preview.path("nextRunAt").asText())).isAfter(Instant.now());
+        owner.json("PUT", resource + "/draft", Map.of("revision", 1, "definition", failing), 200);
+        var approved = owner.json("POST", resource + "/activate", Map.of("revision", 2), 200);
+        assertThat(approved.path("activeVersion").asInt()).isEqualTo(2);
+        jdbc.sql("UPDATE workflow_schedules SET next_run_at = CURRENT_TIMESTAMP - interval '1 second' WHERE workflow_id = :workflow")
+                .param("workflow", workflow).update();
+        String scheduled = awaitScheduledRun(workflow);
+        await(owner, scheduled, "WAITING_RETRY");
+        var failed = await(owner, scheduled, "FAILED");
+        assertThat(failed.path("run").path("invocation").asText()).isEqualTo("SCHEDULED");
+        assertThat(failed.path("run").path("version").asInt()).isEqualTo(2);
+        assertThat(activity(failed, primary).path("attemptCount").asInt()).isEqualTo(3);
+        assertThat(activity(failed, primary).path("responseStatus").asInt()).isEqualTo(503);
+        assertThat(activity(failed, summary).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(failed, alert).path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(failed.path("attempts").size()).isEqualTo(4);
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM workflow_runs WHERE workflow_id = :workflow AND invocation = 'SCHEDULED'")
+                .param("workflow", workflow).query(Long.class).single()).isEqualTo(1);
+        var history = owner.json("GET", "/api/executions?q=Sales&status=FAILED&days=7", null, 200);
+        assertThat(history.path("total").asInt()).isEqualTo(1);
+        assertThat(history.path("counts").path("total").asInt()).isEqualTo(2);
+        assertThat(owner.json("GET", "/api/executions/" + first, null, 200).path("definition").path("nodes").get(0)
+                .path("config").path("url").asText()).endsWith("/source");
+
+        providerRecovered.set(true);
+        assertThat(owner.request("POST", "/api/executions/" + scheduled + "/resume", Map.of("stepId", primary), null)
+                .statusCode()).isEqualTo(204);
+        var resumed = await(owner, scheduled, "SUCCEEDED");
+        assertThat(activity(resumed, primary).path("attemptCount").asInt()).isEqualTo(4);
+        assertThat(activity(resumed, alert).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(activity(resumed, summary).path("status").asText()).isEqualTo("SUCCEEDED");
+
+        providerRecovered.set(false);
+        String canceledId = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        await(owner, canceledId, "WAITING_RETRY");
+        assertThat(owner.request("POST", "/api/executions/" + canceledId + "/cancel", null, null).statusCode()).isEqualTo(204);
+        var canceled = await(owner, canceledId, "CANCELED");
+        assertThat(activity(canceled, primary).path("status").asText()).isEqualTo("CANCELED");
+        owner.json("PUT", resource + "/draft", Map.of("revision", 2, "definition", normal), 200);
+        var manual = owner.json("POST", resource + "/activate", Map.of("revision", 3), 200);
+        assertThat(manual.path("activeVersion").asInt()).isEqualTo(3);
+        assertThat(manual.path("nextRunAt").isNull()).isTrue();
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM workflow_schedules WHERE workflow_id = :workflow")
+                .param("workflow", workflow).query(Long.class).single()).isZero();
+        assertThat(owner.request("DELETE", resource, null, null).statusCode()).isEqualTo(204);
+    }
+
+    @Test
+    void recurrenceUsesConfiguredTimeZoneAndStartsAfterTheReferenceTime() {
+        var daily = new WorkflowTrigger(WorkflowTrigger.Mode.SCHEDULED, WorkflowTrigger.Frequency.DAILY,
+                "09:00", "Asia/Kolkata", null);
+        var weekly = new WorkflowTrigger(WorkflowTrigger.Mode.SCHEDULED, WorkflowTrigger.Frequency.WEEKLY,
+                "09:00", "Asia/Kolkata", DayOfWeek.MONDAY);
+        assertThat(daily.nextAfter(Instant.parse("2026-12-07T03:29:59Z"))).isEqualTo(Instant.parse("2026-12-07T03:30:00Z"));
+        assertThat(daily.nextAfter(Instant.parse("2026-12-07T03:30:00Z"))).isEqualTo(Instant.parse("2026-12-08T03:30:00Z"));
+        assertThat(weekly.nextAfter(Instant.parse("2026-12-07T03:30:00Z"))).isEqualTo(Instant.parse("2026-12-14T03:30:00Z"));
+    }
+
+    private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {
+        return apiStep(id, name, "https://example.com" + path, x, y);
+    }
+
+    private static Map<String, Object> apiStep(UUID id, String name, String url, int x, int y) {
+        return Map.of("id", id, "type", "API_CALL", "x", x, "y", y,
+                "config", Map.of("name", name, "method", "GET", "url", url));
+    }
+
+    private static Map<String, Object> providerStep(UUID id, String type, Map<String, ?> config) {
+        return Map.of("id", id, "type", type, "x", 260, "y", 36, "config", config);
+    }
+
+    private Browser authenticated(String name) throws Exception {
+        var browser = new Browser();
+        String email = UUID.randomUUID() + "@example.com";
+        browser.json("POST", "/api/auth/signup", Map.of("fullName", name, "email", email, "password", PASSWORD,
+                "policyVersion", "test-version", "termsAccepted", true), 201);
+        String login = "email=" + URLEncoder.encode(email, StandardCharsets.UTF_8)
+                + "&password=" + URLEncoder.encode(PASSWORD, StandardCharsets.UTF_8);
+        assertThat(browser.request("POST", "/api/auth/login", null, login).statusCode()).isEqualTo(204);
+        return browser;
+    }
+
+    private JsonNode await(Browser browser, String id, String status) throws Exception {
+        JsonNode latest = null;
+        long until = System.nanoTime() + java.time.Duration.ofSeconds(15).toNanos();
+        while (System.nanoTime() < until) {
+            latest = browser.json("GET", "/api/executions/" + id, null, 200);
+            if (status.equals(latest.path("run").path("status").asText())) return latest;
+            Thread.sleep(75);
+        }
+        throw new AssertionError("Execution did not reach " + status + ": " + latest);
+    }
+
+    private String awaitScheduledRun(UUID workflow) throws InterruptedException {
+        long until = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos();
+        while (System.nanoTime() < until) {
+            var run = jdbc.sql("SELECT id FROM workflow_runs WHERE workflow_id = :workflow AND invocation = 'SCHEDULED'")
+                    .param("workflow", workflow).query(UUID.class).optional();
+            if (run.isPresent()) return run.get().toString();
+            Thread.sleep(75);
+        }
+        throw new AssertionError("Scheduled execution did not start.");
+    }
+
+    private static JsonNode activity(JsonNode details, UUID step) {
+        for (JsonNode node : details.path("steps")) if (step.toString().equals(node.path("stepId").asText())) return node;
+        throw new AssertionError("Step result missing.");
+    }
+
+    private final class Browser {
+        private final HttpClient client = HttpClient.newBuilder().cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL)).build();
+        private final String host = "http://127.0.0.1:" + port;
+
+        JsonNode json(String method, String path, Map<String, ?> data, int expected) throws Exception {
+            var result = request(method, path, data, null);
+            assertThat(result.statusCode()).as("%s %s: %s", method, path, result.body()).isEqualTo(expected);
+            return result.body().isEmpty() ? null : JSON.readTree(result.body());
+        }
+
+        HttpResponse<String> request(String method, String path, Map<String, ?> data, String form) throws Exception {
+            var builder = HttpRequest.newBuilder(URI.create(host + path));
+            if (!"GET".equals(method)) {
+                var csrf = json("GET", "/api/auth/csrf", null, 200);
+                builder.header(csrf.path("headerName").asText(), csrf.path("token").asText());
+            }
+            String body = form != null ? form : data == null ? null : JSON.writeValueAsString(data);
+            if (body != null) builder.header("Content-Type", form == null ? "application/json" : "application/x-www-form-urlencoded");
+            return client.send(builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    private record ProviderRequest(URI uri, String authorization, String idempotencyKey, JsonNode body) {}
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class StubApi {
+        @Bean AtomicBoolean providerRecovered() { return new AtomicBoolean(); }
+        @Bean BlockingQueue<ProviderRequest> providerRequests() { return new LinkedBlockingQueue<>(); }
+        @Bean RestClientCustomizer simulatedProviders(BlockingQueue<ProviderRequest> requests) {
+            return builder -> builder.requestInterceptor((request, body, execution) -> {
+                var uri = request.getURI();
+                String response = switch (uri.toString()) {
+                    case "https://api.openai.com/v1/responses" -> """
+                            {"status":"completed","output":[{"type":"message","content":[
+                                {"type":"output_text","text":"Sales summary from the API."}]}]}
+                            """;
+                    case "https://api.resend.com/emails" -> "{\"id\":\"simulated-message-id\"}";
+                    default -> throw new java.io.IOException("Unexpected provider request in test.");
+                };
+                requests.add(new ProviderRequest(uri, request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION),
+                        request.getHeaders().getFirst("Idempotency-Key"), JSON.readTree(body)));
+                var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+                result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                return result;
+            });
+        }
+        @Bean @Primary HttpActivity testActivity(AtomicBoolean recovered) {
+            return call -> switch (call.url()) {
+                case FIRST_POST -> new HttpActivity.Result(200, POST_JSON, null, false);
+                case MISSING_POST -> new HttpActivity.Result(404, "{}", "API returned HTTP 404.", false);
+                case "https://example.com/decision-source" -> new HttpActivity.Result(200, """
+                        {"post":{"id":1,"title":"First post","tags":["news"],"a/b":true,"nullable":null},"unused":"ignored"}
+                        """, null, false);
+                default -> call.url().endsWith("/transient") && !recovered.get()
+                        ? new HttpActivity.Result(503, null, "Test provider unavailable.", true)
+                        : new HttpActivity.Result(200, "{\"stub\":true}", null, false);
+            };
+        }
+    }
+}
