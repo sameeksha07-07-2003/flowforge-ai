@@ -49,7 +49,7 @@ class ExecutionStore {
                 FROM workflow_schedules s
                 JOIN workflows w ON w.id = s.workflow_id AND w.active_version = s.version
                 JOIN workflow_versions v ON v.workflow_id = s.workflow_id AND v.version = s.version
-                WHERE s.next_run_at <= :now AND w.deleted_at IS NULL AND w.status = 'ACTIVE'
+                WHERE NOT s.paused AND s.next_run_at <= :now AND w.deleted_at IS NULL AND w.status = 'ACTIVE'
                 ORDER BY s.next_run_at LIMIT 20 FOR UPDATE OF w SKIP LOCKED
                 """).param("now", timestamp(now)).query((rs, row) -> new Schedule(rs.getObject("id", UUID.class),
                 rs.getInt("version"), instant(rs, "next_run_at"), definition(rs.getString("definition")))).list();

@@ -94,6 +94,11 @@ class WorkflowController {
         return builder.activate(owner(authentication), id, form.revision());
     }
 
+    @PutMapping("/{id}/schedule")
+    BuilderState schedule(Authentication authentication, @PathVariable UUID id, @Valid @RequestBody Schedule form) {
+        return builder.setSchedulePaused(owner(authentication), id, form.paused());
+    }
+
     @PostMapping("/{id}/run")
     ResponseEntity<RunReceipt> run(Authentication authentication, @PathVariable UUID id) {
         return ResponseEntity.accepted().body(new RunReceipt(executions.manual(owner(authentication), id)));
@@ -165,6 +170,7 @@ class WorkflowController {
     record SaveDraft(@NotNull @PositiveOrZero Integer revision, @NotNull @Valid WorkflowDefinition definition) {}
 
     record Activate(@NotNull @PositiveOrZero Integer revision) {}
+    record Schedule(@NotNull Boolean paused) {}
 
     record Validation(boolean valid, List<Issue> issues, Instant nextRunAt) {}
     record RunReceipt(UUID runId) {}

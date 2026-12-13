@@ -30,7 +30,8 @@ class WorkflowBuilder {
         return jdbc.sql("""
                 SELECT w.id, w.name, w.status, w.active_version, d.definition::text,
                        coalesce(d.revision, 0) AS draft_revision, v.draft_revision AS active_revision,
-                       s.next_run_at, v.definition -> 'trigger' ->> 'timeZone' AS active_time_zone
+                       CASE WHEN NOT s.paused THEN s.next_run_at END AS next_run_at, s.paused AS schedule_paused,
+                       v.definition -> 'trigger' ->> 'timeZone' AS active_time_zone
                 FROM workflows w
                 LEFT JOIN workflow_drafts d ON d.workflow_id = w.id
                 LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.active_version
@@ -45,7 +46,7 @@ class WorkflowBuilder {
                             Workflows.Status.valueOf(rs.getString("status")), rs.getInt("draft_revision"),
                             rs.getObject("active_version", Integer.class), rs.getObject("active_revision", Integer.class),
                             definition == null ? WorkflowDefinition.EMPTY : json.readValue(definition, WorkflowDefinition.class),
-                            next == null ? null : next.toInstant(), rs.getString("active_time_zone"));
+                            next == null ? null : next.toInstant(), rs.getString("active_time_zone"), rs.getBoolean("schedule_paused"));
                 })
                 .optional().orElseThrow(WorkflowController::unavailable);
     }
@@ -110,6 +111,25 @@ class WorkflowBuilder {
                 .optional().orElseThrow(WorkflowController::unavailable);
     }
 
+    @Transactional
+    public BuilderState setSchedulePaused(UUID owner, UUID id, boolean paused) {
+        lockWorkflow(owner, id);
+        var schedule = jdbc.sql("""
+                SELECT s.paused, v.definition::text FROM workflow_schedules s
+                JOIN workflow_versions v ON v.workflow_id = s.workflow_id AND v.version = s.version
+                WHERE s.workflow_id = :id
+                """).param("id", id).query((rs, row) -> new ScheduleState(rs.getBoolean("paused"),
+                json.readValue(rs.getString("definition"), WorkflowDefinition.class).trigger())).optional()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "Activate a scheduled version first."));
+        if (schedule.paused() != paused) {
+            Instant next = paused ? null : schedule.trigger().nextAfter(Instant.now());
+            jdbc.sql("""
+                    UPDATE workflow_schedules SET paused = :paused, next_run_at = coalesce(:next, next_run_at) WHERE workflow_id = :id
+                    """).param("id", id).param("paused", paused).param("next", ExecutionStore.timestamp(next)).update();
+        }
+        return load(owner, id);
+    }
+
     private static void checkRevision(int expected, BuilderState current) {
         if (expected != current.draftRevision()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "This draft changed. Reload it before continuing.");
@@ -127,7 +147,9 @@ class WorkflowBuilder {
     }
 
     record BuilderState(UUID id, String name, Workflows.Status status, int draftRevision, Integer activeVersion,
-                        Integer activeRevision, WorkflowDefinition definition, Instant nextRunAt, String activeTimeZone) {}
+                        Integer activeRevision, WorkflowDefinition definition, Instant nextRunAt, String activeTimeZone, boolean schedulePaused) {}
+
+    private record ScheduleState(boolean paused, WorkflowTrigger trigger) {}
 
     static final class InvalidDefinition extends RuntimeException {
         private final List<Issue> issues;

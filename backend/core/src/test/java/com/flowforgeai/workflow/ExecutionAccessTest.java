@@ -10,6 +10,9 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -413,6 +416,48 @@ class ExecutionAccessTest {
         assertThat(daily.nextAfter(Instant.parse("2026-12-07T03:29:59Z"))).isEqualTo(Instant.parse("2026-12-07T03:30:00Z"));
         assertThat(daily.nextAfter(Instant.parse("2026-12-07T03:30:00Z"))).isEqualTo(Instant.parse("2026-12-08T03:30:00Z"));
         assertThat(weekly.nextAfter(Instant.parse("2026-12-07T03:30:00Z"))).isEqualTo(Instant.parse("2026-12-14T03:30:00Z"));
+    }
+
+    @Test
+    void pauseAndResumeControlsOnlyFutureSchedulesAndPreservesThePauseOnActivation() throws Exception {
+        var owner = authenticated("Schedule Owner");
+        var other = authenticated("Another Schedule Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Schedule Controls"), 201);
+        UUID workflow = UUID.fromString(created.path("id").asText());
+        String resource = "/api/workflows/" + workflow;
+        String schedule = resource + "/schedule";
+        var zone = ZoneId.of("Asia/Kolkata");
+        String time = ZonedDateTime.now(zone).plusHours(2).format(DateTimeFormatter.ofPattern("HH:mm"));
+        var trigger = Map.of("mode", "SCHEDULED", "frequency", "DAILY", "time", time, "timeZone", zone.getId());
+        UUID source = UUID.randomUUID();
+        assertThat(owner.request("PUT", schedule, Map.of("paused", true), null).statusCode()).isEqualTo(409);
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition", Map.of("trigger", trigger,
+                "nodes", List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24)), "edges", List.of())), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        assertThat(other.request("PUT", schedule, Map.of("paused", true), null).statusCode()).isEqualTo(404);
+        var paused = owner.json("PUT", schedule, Map.of("paused", true), 200);
+        assertThat(paused.path("schedulePaused").asBoolean()).isTrue();
+        assertThat(paused.path("nextRunAt").isNull()).isTrue();
+        makeScheduleDue(workflow);
+        store.enqueueDue(Instant.now());
+        assertThat(jdbc.sql("SELECT count(*) FROM workflow_runs WHERE workflow_id = :id AND invocation = 'SCHEDULED'")
+                .param("id", workflow).query(Long.class).single()).isZero();
+        String manual = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(await(owner, manual, "SUCCEEDED").path("run").path("invocation").asText()).isEqualTo("MANUAL");
+
+        owner.json("PUT", resource + "/draft", Map.of("revision", 1, "definition", Map.of("trigger", trigger,
+                "nodes", List.of(apiStep(source, "Updated Post Fetch", FIRST_POST, 24, 24)), "edges", List.of())), 200);
+        assertThat(owner.json("POST", resource + "/activate", Map.of("revision", 2), 200).path("schedulePaused").asBoolean()).isTrue();
+        var resumed = owner.json("PUT", schedule, Map.of("paused", false), 200);
+        assertThat(resumed.path("schedulePaused").asBoolean()).isFalse();
+        assertThat(Instant.parse(resumed.path("nextRunAt").asText())).isAfter(Instant.now());
+        makeScheduleDue(workflow);
+        assertThat(await(owner, awaitScheduledRun(workflow), "SUCCEEDED").path("run").path("version").asInt()).isEqualTo(2);
+    }
+
+    private void makeScheduleDue(UUID workflow) {
+        jdbc.sql("UPDATE workflow_schedules SET next_run_at = now() - interval '1 second' WHERE workflow_id = :id")
+                .param("id", workflow).update();
     }
 
     private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {
