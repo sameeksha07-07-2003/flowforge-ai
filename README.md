@@ -72,3 +72,9 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 - In `frontend`, run `npm.cmd run build` to type-check and build the production UI.
 - Run the backend integration tests against a **separate test database**, with `FLOWFORGE_TEST_DB_URL`, `FLOWFORGE_TEST_DB_USER`, and `FLOWFORGE_TEST_DB_PASSWORD` set. Use `.\mvnw.cmd test` from `backend`. The tests cover account access, draft versioning, ownership, scheduled and manual execution, both outcomes, retries, cancellation, and resumption. Workflow tests simulate HTTP, OpenAI, and Resend responses.
 - With provider credentials configured, verify live account creation/sign-in through Google and delivery of a reset message to a test inbox.
+
+## GitHub Actions and release downloads
+
+**FlowForge CI and Delivery** runs on pull requests into `main`, pushes to `main`, and pushes of version tags such as `v0.1.0`. The workflow starts a fresh PostgreSQL database, checks that the database-backed tests actually ran, builds the backend JAR, and type-checks and builds the frontend. CI uses simulated provider responses and requires no live provider keys.
+
+Open the pull request's **Checks** tab or the repository's **Actions** tab to see the result and logs. For a version tag, a passing run also provides a `flowforge-<tag>` download under **Artifacts**. It contains `backend/flowforge-core.jar` and the static frontend in `frontend/`. The download is ready for a separate deployment step. To host it, run the JAR with Java 21 and a configured PostgreSQL database, and serve the frontend with single-page app routing and the same-origin backend routes shown in `frontend/vite.config.ts`.
