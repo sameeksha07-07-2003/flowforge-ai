@@ -49,7 +49,8 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
     return () => { window.clearInterval(poll); abort.abort() }
   }, [id, reload, live, endSession])
 
-  const selection = selected ?? data?.steps.find(step => step.status === 'FAILED')?.stepId ?? data?.definition.nodes[0]?.id ?? null
+  const selection = selected ?? data?.steps.find(step => step.status === 'FAILED' || step.status === 'NEEDS_REVIEW')?.stepId
+    ?? data?.definition.nodes[0]?.id ?? null
   const current = data?.definition.nodes.find(step => step.id === selection)
   const activity = data?.steps.find(step => step.stepId === selection)
   const attempts = data?.attempts.filter(attempt => attempt.stepId === selection) ?? []

@@ -31,7 +31,7 @@
 .execution-status.succeeded { color: #0d6138; background: #dcf4e3; }
 .execution-status.failed { color: #a51d40; background: #fbe2eb; }
 .execution-status.running, .execution-status.queued { color: #5324aa; background: #eee1ff; }
-.execution-status.waiting_retry { color: #854512; background: #ffeed8; }
+.execution-status.waiting_retry, .execution-status.needs_review { color: #854512; background: #ffeed8; }
 .execution-empty { display: grid; gap: 7px; justify-items: center; padding: 40px 15px; text-align: center; color: var(--workspace-muted); }
 .execution-empty h2 { margin: 0; font-size: 18px; color: var(--workspace-ink); }
 .execution-empty p { margin: 0; font-size: 13px; }
@@ -69,7 +69,7 @@
 .execution-graph-node small { color: var(--workspace-muted); font-size: 11px; }
 .execution-graph-node.succeeded { background: #f0faf3; border-color: #cbe9d5; }
 .execution-graph-node.failed { background: #fff1f5; border-color: #f4c1d1; }
-.execution-graph-node.waiting_retry { background: #fff7eb; border-color: #f4d6ad; }
+.execution-graph-node.waiting_retry, .execution-graph-node.needs_review { background: #fff7eb; border-color: #f4d6ad; }
 .execution-graph-node[aria-pressed='true'] { z-index: 1; border-color: #8050d4; outline: 2px solid #8d64d935; }
 .execution-graph-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 7px 11px; border-top: 1px solid var(--workspace-line); font-size: 11px; }
 .execution-graph-legend .success { color: #17653f; }

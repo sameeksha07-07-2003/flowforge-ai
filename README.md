@@ -54,6 +54,8 @@ API Call activities send requests to configured public HTTPS hosts. JSONPlacehol
 
 Schedules launch the approved version while the backend is running. Activating a Manual version removes that workflow’s schedule. Each scheduled occurrence is claimed once, and an overlapping occurrence is recorded as skipped. A failure-handling branch can finish successfully while the run still shows the original step failure. Resume a failed GET or HEAD step from Run Details to keep prior successful steps and their results.
 
+After a worker stops, the runner can reclaim its expired 20-second lease and continue the same run using saved step results. It can retry interrupted GET, HEAD, Data Process, and Condition steps within the retry limit. If an email, AI request, or write API step stopped before its result was saved, the run shows **Needs Review**. Check the external service before repeating that operation.
+
 Connect `API Call → AI Summary → Send Email` with green Success arrows. In each receiving activity, use **Source output** to select the directly connected activity whose saved output preview it should use. Connect a separate **Send Email** step to the API Call's red Failure arrow and enable **Include failure details** to send an alert if the API call fails.
 
 - **AI Summary** sends the selected output preview and the optional summary instructions to the configured provider. OpenAI is the default. Set `OPENAI_API_KEY` for OpenAI. The default model is `gpt-5.4-mini` and can be overridden with `FLOWFORGE_OPENAI_MODEL`.

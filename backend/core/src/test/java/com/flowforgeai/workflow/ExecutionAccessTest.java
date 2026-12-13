@@ -37,6 +37,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -55,6 +56,7 @@ class ExecutionAccessTest {
     private static final String POST_JSON = "{\"id\":1,\"title\":\"First post\",\"body\":\"Sample post text\"}";
     @LocalServerPort int port;
     @Autowired JdbcClient jdbc;
+    @Autowired ExecutionStore store;
     @Autowired AtomicBoolean providerRecovered;
     @Autowired BlockingQueue<ProviderRequest> providerRequests;
 
@@ -233,6 +235,94 @@ class ExecutionAccessTest {
 
     private static Map<String, Object> edge(UUID from, UUID to, String outcome) {
         return Map.of("from", from, "to", to, "outcome", outcome);
+    }
+
+    @Test
+    void expiredRunContinuesFromSavedOutputWithoutRepeatingTheApiCall() throws Exception {
+        var owner = authenticated("Checkpoint Owner");
+        UUID source = UUID.randomUUID();
+        UUID mapping = UUID.randomUUID();
+        UUID condition = UUID.randomUUID();
+        var mapped = providerStep(mapping, "DATA_PROCESS", Map.of("name", "Keep Post ID", "sourceStepId", source,
+                "mappings", List.of(Map.of("path", "/id", "name", "postId"))));
+        var job = interruptedRun(owner, List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24), mapped,
+                numberRule(condition, mapping, "/postId", "70")), List.of(edge(source, mapping, "SUCCESS"),
+                edge(mapping, condition, "SUCCESS")));
+        seedAttempt(job.id(), source, "SUCCEEDED", "{\"id\":71}");
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "SUCCEEDED");
+        assertThat(run.path("run").path("id").asText()).isEqualTo(job.id().toString());
+        assertThat(run.path("run").path("version").asInt()).isEqualTo(1);
+        assertThat(activity(run, source).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(activity(run, mapping).path("outputPreview").asText()).isEqualTo("{\"postId\":71}");
+        assertThat(activity(run, condition).path("outputPreview").asText()).isEqualTo("true");
+    }
+
+    @Test
+    void staleWorkerCannotSaveOverAnotherClaimAndAnInterruptedGetCanRetry() throws Exception {
+        var owner = authenticated("Read Recovery Owner");
+        UUID source = UUID.randomUUID();
+        var job = interruptedRun(owner, List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24)), List.of());
+        seedAttempt(job.id(), source, "RUNNING", null);
+        jdbc.sql("UPDATE workflow_runs SET lease_token = :token WHERE id = :run")
+                .param("token", UUID.randomUUID()).param("run", job.id()).update();
+        assertThatThrownBy(() -> store.finishStep(job, source, 1, ExecutionStore.StepStatus.SUCCEEDED,
+                new HttpActivity.Result(200, "stale", null, false), Instant.now(), null))
+                .isInstanceOf(ExecutionStore.LeaseLost.class);
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "SUCCEEDED");
+        assertThat(activity(run, source).path("attemptCount").asInt()).isEqualTo(2);
+        assertThat(activity(run, source).path("outputPreview").asText()).isEqualTo(POST_JSON);
+        assertThat(run.path("attempts").get(0).path("detail").asText()).contains("Worker stopped");
+    }
+
+    @Test
+    void interruptedEmailNeedsReviewWithoutSendingAnotherMessage() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Email Recovery Owner");
+        UUID email = UUID.randomUUID();
+        var job = interruptedRun(owner, List.of(providerStep(email, "SEND_EMAIL", Map.of("name", "Send Alert",
+                "recipient", "manager@example.com", "subject", "Test alert", "message", "Test message"))), List.of());
+        seedAttempt(job.id(), email, "RUNNING", null);
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "NEEDS_REVIEW");
+        assertThat(activity(run, email).path("status").asText()).isEqualTo("NEEDS_REVIEW");
+        assertThat(activity(run, email).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(run.path("attempts").get(0).path("finishedAt").isTextual()).isTrue();
+        assertThat(providerRequests).isEmpty();
+    }
+
+    private ExecutionStore.Job interruptedRun(Browser owner, List<?> nodes, List<?> edges) throws Exception {
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Recovery Test"), 201);
+        UUID workflow = UUID.fromString(created.path("id").asText());
+        String resource = "/api/workflows/" + workflow;
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition", Map.of("nodes", nodes, "edges", edges)), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        UUID run = UUID.randomUUID();
+        UUID token = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO workflow_runs (id, workflow_id, version, invocation, status, created_at, started_at, lease_until, lease_token)
+                VALUES (:run, :workflow, 1, 'MANUAL', 'RUNNING', now(), now(), now() + interval '2 minutes', :token)
+                """).param("run", run).param("workflow", workflow).param("token", token).update();
+        return new ExecutionStore.Job(run, token, null);
+    }
+
+    private void seedAttempt(UUID run, UUID step, String status, String output) {
+        jdbc.sql("""
+                INSERT INTO workflow_run_steps (run_id, step_id, status, attempt_count, started_at, finished_at, output_preview)
+                VALUES (:run, :step, :status, 1, now(), CASE WHEN :status = 'SUCCEEDED' THEN now() END, :output)
+                """).param("run", run).param("step", step).param("status", status).param("output", output).update();
+        jdbc.sql("""
+                INSERT INTO workflow_step_attempts (run_id, step_id, attempt, started_at, finished_at)
+                SELECT run_id, step_id, 1, started_at, finished_at FROM workflow_run_steps WHERE run_id = :run AND step_id = :step
+                """).param("run", run).param("step", step).update();
+    }
+
+    private void expireLease(UUID run) {
+        jdbc.sql("UPDATE workflow_runs SET lease_until = now() - interval '1 second' WHERE id = :run").param("run", run).update();
     }
 
     @Test

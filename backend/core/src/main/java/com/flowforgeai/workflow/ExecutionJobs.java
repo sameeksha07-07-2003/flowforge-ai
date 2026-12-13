@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import com.flowforgeai.workflow.ExecutionStore.Job;
+import com.flowforgeai.workflow.ExecutionStore.LeaseLost;
 import com.flowforgeai.workflow.ExecutionStore.Progress;
 import com.flowforgeai.workflow.ExecutionStore.RunStatus;
 import com.flowforgeai.workflow.ExecutionStore.StepStatus;
@@ -27,6 +28,7 @@ class ExecutionJobs {
     private final WorkflowActivityProviders providers;
     private final WorkflowDataActivities data;
     private final long retrySeconds;
+    private volatile LeaseRenewal activeLease;
 
     ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowDataActivities data,
                   @Value("${flowforge.workflow.retry-delay-seconds:5}") long retrySeconds) {
@@ -43,11 +45,27 @@ class ExecutionJobs {
     @Scheduled(fixedDelayString = "${flowforge.workflow.poll-ms:1000}")
     void runs() { store.claim(Instant.now()).ifPresent(this::execute); }
 
+    @Scheduled(fixedDelay = 5_000)
+    void renewActiveLease() {
+        var active = activeLease;
+        Instant now = Instant.now();
+        if (active != null && now.isBefore(active.deadline())) store.renewLease(active.job(), now);
+    }
+
     private void execute(Job job) {
+        activeLease = new LeaseRenewal(job, Instant.now().plusSeconds(90));
         try {
             run(job);
+        } catch (LeaseLost ignored) {
+            // An expired worker must leave all further updates to the new lease holder.
         } catch (RuntimeException failure) {
-            store.finish(job.id(), RunStatus.FAILED, "An internal error stopped the execution.", Instant.now());
+            try {
+                store.fail(job, "An internal error stopped the execution.", Instant.now());
+            } catch (LeaseLost ignored) {
+                // The lease expired before the error could be recorded.
+            }
+        } finally {
+            activeLease = null;
         }
     }
 
@@ -59,11 +77,11 @@ class ExecutionJobs {
         remaining.removeIf(step -> terminal(progress.get(step.id())));
 
         while (!remaining.isEmpty()) {
-            if (cancelIfRequested(job.id())) return;
+            if (cancelIfRequested(job)) return;
             var next = remaining.stream().filter(step -> routes.incoming(step.id())
                     .keySet().stream().allMatch(parent -> terminal(progress.get(parent)))).findFirst();
             if (next.isEmpty()) {
-                store.finish(job.id(), RunStatus.FAILED, "The workflow graph could not be resolved.", Instant.now());
+                store.finish(job, RunStatus.FAILED, "The workflow graph could not be resolved.", Instant.now());
                 return;
             }
             var step = next.get();
@@ -75,25 +93,28 @@ class ExecutionJobs {
                     .anyMatch(edge -> WorkflowRoutes.matches(progress.get(parent), edge.outcome())));
             if (runStep) {
                 int retries = progress.containsKey(step.id()) ? progress.get(step.id()).retries() : 0;
-                int attempt = store.beginStep(job.id(), step.id(), Instant.now());
+                Instant started = Instant.now();
+                int attempt = store.beginStep(job, step.id(), started);
+                activeLease = new LeaseRenewal(job, started.plusSeconds(90));
+                if (cancelIfRequested(job)) return;
                 var result = activity(job, step, selectedParents, progress);
                 Instant now = Instant.now();
-                boolean waiting = !result.succeeded() && result.retryable() && retries < 2
-                        && "API_CALL".equals(step.type()) && HttpActivity.replayable(step.config().method()) && !store.shouldStop(job.id());
+                boolean waiting = !result.succeeded() && result.retryable() && retries < ExecutionStore.MAX_STEP_RETRIES
+                        && "API_CALL".equals(step.type()) && HttpActivity.replayable(step.config().method()) && !store.shouldStop(job, now);
                 StepStatus status = result.succeeded() ? StepStatus.SUCCEEDED : waiting ? StepStatus.WAITING_RETRY : StepStatus.FAILED;
-                store.finishStep(job.id(), step.id(), attempt, status, result, now,
+                store.finishStep(job, step.id(), attempt, status, result, now,
                         waiting ? now.plusSeconds(retrySeconds * (retries + 1)) : null);
                 if (waiting) return;
                 progress.put(step.id(), new Progress(step.id(), status, attempt, retries, result.output(), result.detail()));
             } else {
-                store.skipStep(job.id(), step.id(), Instant.now());
+                store.skipStep(job, step.id(), Instant.now());
                 progress.put(step.id(), new Progress(step.id(), StepStatus.SKIPPED, 0, 0, null, null));
             }
             remaining.remove(step);
         }
-        if (cancelIfRequested(job.id())) return;
+        if (cancelIfRequested(job)) return;
         boolean failed = progress.values().stream().anyMatch(step -> step.status() == StepStatus.FAILED);
-        store.finish(job.id(), failed ? RunStatus.FAILED : RunStatus.SUCCEEDED,
+        store.finish(job, failed ? RunStatus.FAILED : RunStatus.SUCCEEDED,
                 failed ? "At least one activity failed." : null, Instant.now());
     }
 
@@ -133,12 +154,15 @@ class ExecutionJobs {
         return new Result(null, null, "This activity type is unavailable.", false);
     }
 
-    private boolean cancelIfRequested(UUID run) {
-        if (!store.shouldStop(run)) return false;
-        store.finish(run, RunStatus.CANCELED, "Execution canceled.", Instant.now());
+    private boolean cancelIfRequested(Job job) {
+        Instant now = Instant.now();
+        if (!store.shouldStop(job, now)) return false;
+        store.finish(job, RunStatus.CANCELED, "Execution canceled.", now);
         return true;
     }
 
     private static boolean terminal(Progress progress) { return progress != null && progress.status().terminal(); }
+
+    private record LeaseRenewal(Job job, Instant deadline) {}
 
 }
