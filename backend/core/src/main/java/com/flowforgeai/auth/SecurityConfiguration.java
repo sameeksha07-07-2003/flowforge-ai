@@ -76,7 +76,8 @@ class SecurityConfiguration {
                         .requestMatchers("/api/health", "/api/auth/csrf", "/api/auth/options", "/api/auth/signup", "/api/auth/login",
                                 "/api/auth/forgot-password", "/api/auth/reset-password", "/api/auth/google/start", "/api/auth/google/complete",
                                 "/oauth2/authorization/google", "/login/oauth2/code/google", "/error").permitAll()
-                        .requestMatchers("/api/auth/me", "/api/workflows", "/api/workflows/**", "/api/executions", "/api/executions/**").authenticated()
+                        .requestMatchers("/api/auth/me", "/api/workflows", "/api/workflows/**", "/api/executions", "/api/executions/**",
+                                "/api/connections", "/api/connections/**").authenticated()
                         .anyRequest().denyAll())
                 .requestCache(cache -> cache.disable())
                 .headers(headers -> headers.referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER)))

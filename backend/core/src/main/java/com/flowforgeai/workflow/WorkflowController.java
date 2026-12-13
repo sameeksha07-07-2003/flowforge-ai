@@ -84,7 +84,7 @@ class WorkflowController {
     Validation validateDraft(Authentication authentication, @PathVariable UUID id,
                              @Valid @RequestBody WorkflowDefinition definition) {
         if (!workflows.exists(owner(authentication), id)) throw unavailable();
-        var issues = builder.activationIssues(definition);
+        var issues = builder.activationIssues(owner(authentication), definition);
         Instant next = definition.trigger().issues().isEmpty() ? definition.trigger().nextAfter(Instant.now()) : null;
         return new Validation(issues.isEmpty(), issues, next);
     }

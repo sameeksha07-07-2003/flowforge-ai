@@ -46,6 +46,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "flowforge.auth.secure-cookies=false", "flowforge.auth.policy-version=test-version",
         "flowforge.workflow.poll-ms=100", "flowforge.workflow.retry-delay-seconds=1",
+        "flowforge.workflow.allowed-http-hosts=example.com,jsonplaceholder.typicode.com",
+        "flowforge.workflow.connections-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "flowforge.workflow.ai-summary-provider=openai",
         "flowforge.workflow.openai-key=test-openai", "flowforge.workflow.openai-model=test-summary-model",
         "flowforge.workflow.resend-key=", "flowforge.workflow.resend-fallback-key=test-resend",
@@ -57,6 +59,10 @@ class ExecutionAccessTest {
     private static final String FIRST_POST = "https://jsonplaceholder.typicode.com/posts/1";
     private static final String MISSING_POST = "https://jsonplaceholder.typicode.com/posts/999999";
     private static final String POST_JSON = "{\"id\":1,\"title\":\"First post\",\"body\":\"Sample post text\"}";
+    private static final String AUTHENTICATED_API = "https://example.com/authenticated";
+    private static final String API_KEY = "test-saved-api-key";
+    private static final String ROTATED_KEY = "test-rotated-api-key";
+    private static final String EMAIL_KEY = "test-saved-email-key";
     @LocalServerPort int port;
     @Autowired JdbcClient jdbc;
     @Autowired ExecutionStore store;
@@ -315,7 +321,7 @@ class ExecutionAccessTest {
                 INSERT INTO workflow_runs (id, workflow_id, version, invocation, status, created_at, started_at, lease_until, lease_token)
                 VALUES (:run, :workflow, 1, 'MANUAL', 'RUNNING', now(), now(), now() + interval '2 minutes', :token)
                 """).param("run", run).param("workflow", workflow).param("token", token).update();
-        return new ExecutionStore.Job(run, token, null);
+        return new ExecutionStore.Job(run, token, null, null);
     }
 
     private void seedAttempt(UUID run, UUID step, String status, String output) {
@@ -331,6 +337,52 @@ class ExecutionAccessTest {
 
     private void expireLease(UUID run) {
         jdbc.sql("UPDATE workflow_runs SET lease_until = now() - interval '1 second' WHERE id = :run").param("run", run).update();
+    }
+
+    @Test
+    void approvedConnectionsUseEncryptedOwnerScopedKeysAndProtectRunOutputs() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Connection Owner");
+        var other = authenticated("Other Connection Owner");
+        var api = owner.json("POST", "/api/connections", Map.of("kind", "API", "name", "Data API",
+                "scope", "https://example.com", "key", API_KEY), 201);
+        var resend = owner.json("POST", "/api/connections", Map.of("kind", "RESEND", "name", "Alerts",
+                "scope", "alerts@example.com", "key", EMAIL_KEY), 201);
+        String apiId = api.path("id").asText();
+        String apiPath = "/api/connections/" + apiId;
+        var stored = jdbc.sql("SELECT encrypted_key FROM workflow_connections WHERE id = :id")
+                .param("id", UUID.fromString(apiId)).query(byte[].class).single();
+        assertThat(new String(stored, StandardCharsets.ISO_8859_1)).doesNotContain(API_KEY);
+        assertThat(owner.json("GET", "/api/connections", null, 200).toString()).doesNotContain(API_KEY, EMAIL_KEY);
+        assertThat(other.json("GET", "/api/connections", null, 200).path("items").size()).isZero();
+        assertThat(other.request("DELETE", apiPath, null, null).statusCode()).isEqualTo(404);
+        assertThat(owner.request("POST", apiPath + "/test", Map.of("url", FIRST_POST), null).statusCode()).isEqualTo(400);
+        assertThat(owner.json("POST", apiPath + "/test", Map.of("url", AUTHENTICATED_API), 200).path("succeeded").asBoolean()).isTrue();
+        assertThat(owner.request("PUT", apiPath + "/key", Map.of("key", ROTATED_KEY), null).statusCode()).isEqualTo(204);
+
+        UUID source = UUID.randomUUID();
+        UUID email = UUID.randomUUID();
+        var definition = Map.of("nodes", List.of(Map.of("id", source, "type", "API_CALL", "x", 24, "y", 24,
+                        "config", Map.of("name", "Fetch Protected Data", "method", "GET", "url", AUTHENTICATED_API, "connectionId", apiId)),
+                providerStep(email, "SEND_EMAIL", Map.of("name", "Send Alert", "connectionId", resend.path("id").asText(),
+                        "sourceStepId", source, "recipient", "manager@example.com", "subject", "Alert"))),
+                "edges", List.of(edge(source, email, "SUCCESS")));
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Saved Credentials"), 201);
+        String resource = "/api/workflows/" + created.path("id").asText();
+        var run = saveActivateAndRun(owner, resource, 0, definition, "SUCCEEDED");
+        assertThat(activity(run, source).path("outputPreview").asText()).contains("[redacted]").doesNotContain(ROTATED_KEY);
+        var outgoing = providerRequests.remove();
+        assertThat(outgoing.authorization()).isEqualTo("Bearer " + EMAIL_KEY);
+        assertThat(outgoing.body().path("from").asText()).isEqualTo("alerts@example.com");
+        assertThat(outgoing.body().path("text").asText()).contains("[redacted]").doesNotContain(ROTATED_KEY);
+        assertThat(owner.request("DELETE", apiPath, null, null).statusCode()).isEqualTo(204);
+        String missing = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(activity(await(owner, missing, "FAILED"), source).path("detail").asText()).contains("connection is unavailable");
+
+        var otherWorkflow = other.json("POST", "/api/workflows", Map.of("name", "Another Workflow"), 201);
+        var invalid = other.json("POST", "/api/workflows/" + otherWorkflow.path("id").asText() + "/validate", definition, 200);
+        assertThat(invalid.path("valid").asBoolean()).isFalse();
+        assertThat(invalid.path("issues").toString()).contains("connectionId");
     }
 
     @Test
@@ -597,7 +649,10 @@ class ExecutionAccessTest {
             });
         }
         @Bean @Primary HttpActivity testActivity(AtomicBoolean recovered) {
-            return call -> switch (call.url()) {
+            return (call, bearer) -> switch (call.url()) {
+                case AUTHENTICATED_API -> ("HEAD".equals(call.method()) ? API_KEY : ROTATED_KEY).equals(bearer)
+                        ? new HttpActivity.Result(200, "{\"authorization\":\"Bearer " + bearer + "\"}", null, false)
+                        : new HttpActivity.Result(401, null, "The API did not accept the key.", false);
                 case FIRST_POST -> new HttpActivity.Result(200, POST_JSON, null, false);
                 case MISSING_POST -> new HttpActivity.Result(404, "{}", "API returned HTTP 404.", false);
                 case "https://example.com/decision-source" -> new HttpActivity.Result(200, """

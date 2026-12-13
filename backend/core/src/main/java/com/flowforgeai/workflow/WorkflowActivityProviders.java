@@ -61,7 +61,7 @@ class WorkflowActivityProviders {
             if ("AI_SUMMARY".equals(node.type()) && summaryIssue != null) {
                 issues.add(new Issue(node.id(), "provider", summaryIssue));
             }
-            if ("SEND_EMAIL".equals(node.type()) && (resendKey.isBlank() || sender.isBlank())) {
+            if ("SEND_EMAIL".equals(node.type()) && node.config().connectionId() == null && (resendKey.isBlank() || sender.isBlank())) {
                 issues.add(new Issue(node.id(), "provider", "Configure a Resend key and verified workflow sender to activate Send Email."));
             }
         }
@@ -123,10 +123,18 @@ class WorkflowActivityProviders {
 
     Result send(String recipient, String subject, String message, String idempotencyKey) {
         if (resendKey.isBlank() || sender.isBlank()) return unavailable("Send Email requires a Resend key and verified workflow sender.");
+        return send(recipient, subject, message, idempotencyKey, resendKey, sender);
+    }
+
+    Result send(String recipient, String subject, String message, String idempotencyKey, WorkflowConnections.Access access) {
+        return send(recipient, subject, message, idempotencyKey, access.key(), access.connection().scope());
+    }
+
+    private Result send(String recipient, String subject, String message, String idempotencyKey, String key, String from) {
         try {
-            var response = resend.post().uri("/emails").headers(headers -> headers.setBearerAuth(resendKey))
+            var response = resend.post().uri("/emails").headers(headers -> headers.setBearerAuth(key))
                     .header("Idempotency-Key", idempotencyKey).contentType(MediaType.APPLICATION_JSON)
-                    .body(Map.of("from", sender, "to", List.of(recipient), "subject", subject, "text", message))
+                    .body(Map.of("from", from, "to", List.of(recipient), "subject", subject, "text", message))
                     .retrieve().toEntity(JsonNode.class);
             JsonNode document = response.getBody();
             if (document == null || document.path("id").asText().isBlank()) {

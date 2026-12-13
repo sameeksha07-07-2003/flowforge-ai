@@ -75,6 +75,20 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 
 The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
 
+## Saved connections
+
+Set `FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY` to one stable 32-byte Base64 key in the backend environment. Keep that value with your deployment secrets and database backups. On Windows, generate it locally with:
+
+```powershell
+$flowforgeConnectionBytes = New-Object byte[] 32
+$flowforgeConnectionRng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$flowforgeConnectionRng.GetBytes($flowforgeConnectionBytes)
+$flowforgeConnectionRng.Dispose()
+[Convert]::ToBase64String($flowforgeConnectionBytes)
+```
+
+Restart the backend, open **Connections**, and save an API bearer token for an HTTPS origin in the configured host allowlist, or save a Resend key with a verified sender. Use **Test** to run a HEAD check on the saved API origin or send a Resend test message to an inbox you control. Select the connection in an appropriate Builder step and activate the draft. Replacing a key keeps the reference in approved workflows. Removing a connection makes steps that reference it fail with a configuration error until a replacement is selected. The Builder never stores the key in a version.
+
 ## Verify
 
 - In `frontend`, run `npm.cmd run build` to type-check and build the production UI.

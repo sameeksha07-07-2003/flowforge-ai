@@ -100,10 +100,11 @@ class ExecutionStore {
                     FROM candidate WHERE r.id = candidate.id
                     RETURNING r.id, r.workflow_id, r.version, candidate.status AS previous_status
                 )
-                SELECT c.id, c.previous_status, v.definition::text FROM claimed c
+                SELECT c.id, c.previous_status, v.definition::text, w.owner_id FROM claimed c
                 JOIN workflow_versions v ON v.workflow_id = c.workflow_id AND v.version = c.version
+                JOIN workflows w ON w.id = c.workflow_id
                 """).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS))).param("token", token)
-                .query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token,
+                .query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token, rs.getObject("owner_id", UUID.class),
                         definition(rs.getString("definition"))), "RUNNING".equals(rs.getString("previous_status")))).optional();
         return claim.filter(picked -> !picked.interrupted() || recover(picked.job(), now)).map(Claim::job);
     }
@@ -315,7 +316,7 @@ class ExecutionStore {
 
     static final class LeaseLost extends RuntimeException {}
 
-    record Job(UUID id, UUID token, WorkflowDefinition definition) {}
+    record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition) {}
     record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail) {}
     private record Claim(Job job, boolean interrupted) {}
     private record Active(Integer version) {}

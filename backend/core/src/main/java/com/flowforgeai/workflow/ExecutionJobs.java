@@ -27,15 +27,18 @@ class ExecutionJobs {
     private final HttpActivity http;
     private final WorkflowActivityProviders providers;
     private final WorkflowDataActivities data;
+    private final WorkflowConnections connections;
     private final long retrySeconds;
     private volatile LeaseRenewal activeLease;
 
     ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowDataActivities data,
+                  WorkflowConnections connections,
                   @Value("${flowforge.workflow.retry-delay-seconds:5}") long retrySeconds) {
         this.store = store;
         this.http = http;
         this.providers = providers;
         this.data = data;
+        this.connections = connections;
         this.retrySeconds = Math.max(1, retrySeconds);
     }
 
@@ -120,7 +123,15 @@ class ExecutionJobs {
 
     private Result activity(Job job, WorkflowDefinition.Node step, Set<UUID> incoming, Map<UUID, Progress> progress) {
         var config = step.config();
-        if ("API_CALL".equals(step.type())) return http.execute(config.apiCall());
+        WorkflowConnections.Access access = config.connectionId() == null ? null : connections.forStep(job.owner(), step).orElse(null);
+        if (config.connectionId() != null && access == null) return new Result(null, null, WorkflowConnections.UNAVAILABLE, false);
+        if ("API_CALL".equals(step.type())) {
+            if (access == null) return http.execute(config.apiCall());
+            var result = http.execute(config.apiCall(), access.key());
+            String preview = result.output();
+            return preview == null ? result : new Result(result.statusCode(), preview.replace(access.key(), "[redacted]")
+                    .replace(access.key().replace("/", "\\/"), "[redacted]"), result.detail(), result.retryable(), result.succeeded());
+        }
 
         String input = null;
         if (config.sourceStepId() != null) {
@@ -148,8 +159,10 @@ class ExecutionJobs {
                 if (!failures.isEmpty()) parts.add("Failed activities:\n" + String.join("\n", failures));
             }
             if (parts.isEmpty()) return new Result(null, null, "No message content was available for this email.", false);
-            return providers.send(config.recipient(), config.subject(), String.join("\n\n", parts),
-                    "flowforge/" + job.id() + "/" + step.id());
+            String key = "flowforge/" + job.id() + "/" + step.id();
+            String message = String.join("\n\n", parts);
+            return access == null ? providers.send(config.recipient(), config.subject(), message, key)
+                    : providers.send(config.recipient(), config.subject(), message, key, access);
         }
         return new Result(null, null, "This activity type is unavailable.", false);
     }

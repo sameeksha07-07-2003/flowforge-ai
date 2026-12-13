@@ -5,6 +5,7 @@ import { CredentialsPage, PasswordRecoveryPage } from './auth/AuthPages'
 import { Wordmark } from './auth/AuthLayout'
 import { WorkspaceLayout } from './workspace/WorkspaceLayout'
 import { DashboardHome } from './workspace/dashboard/DashboardHome'
+import { ConnectionsPage } from './workspace/connections/ConnectionsPage'
 import { MyWorkflows } from './workspace/MyWorkflows'
 import { WorkflowBuilderPage } from './workspace/builder/WorkflowBuilderPage'
 import { ExecutionHistory } from './workspace/executions/ExecutionHistory'
@@ -33,6 +34,7 @@ createRoot(document.getElementById('root')!).render(
         <Route path="/reset-password" element={<PasswordRecoveryPage key="reset" reset />} />
         <Route element={<WorkspaceLayout />}>
           <Route path="/dashboard" element={<DashboardHome />} />
+          <Route path="/connections" element={<ConnectionsPage />} />
           <Route path="/workflows" element={<MyWorkflows />} />
           <Route path="/workflows/:id/builder" element={<WorkflowBuilderPage />} />
           <Route path="/executions" element={<ExecutionHistory />} />

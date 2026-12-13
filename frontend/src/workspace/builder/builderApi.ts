@@ -13,7 +13,7 @@ export type ConditionRule = { path: string; operator: keyof typeof comparisonLab
 export type StepConfig = {
   name: string; method: string; url: string; sourceStepId?: string | null; instructions?: string;
   recipient?: string; subject?: string; message?: string; includeFailureDetails?: boolean;
-  mappings?: FieldMapping[]; rule?: ConditionRule | null;
+  mappings?: FieldMapping[]; rule?: ConditionRule | null; connectionId?: string | null;
 }
 export type Step = { id: string; type: ActivityType; x: number; y: number; config: StepConfig }
 export const outcomes = ['SUCCESS', 'FAILURE', 'TRUE', 'FALSE'] as const

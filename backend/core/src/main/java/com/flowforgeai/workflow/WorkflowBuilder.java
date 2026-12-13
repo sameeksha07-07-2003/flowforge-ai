@@ -20,12 +20,15 @@ class WorkflowBuilder {
     private final JsonMapper json;
     private final WorkflowActivityProviders providers;
     private final WorkflowAudit audit;
+    private final WorkflowConnections connections;
 
-    WorkflowBuilder(JdbcClient jdbc, JsonMapper json, WorkflowActivityProviders providers, WorkflowAudit audit) {
+    WorkflowBuilder(JdbcClient jdbc, JsonMapper json, WorkflowActivityProviders providers, WorkflowAudit audit,
+                    WorkflowConnections connections) {
         this.jdbc = jdbc;
         this.json = json;
         this.providers = providers;
         this.audit = audit;
+        this.connections = connections;
     }
 
     BuilderState load(UUID owner, UUID id) {
@@ -79,7 +82,7 @@ class WorkflowBuilder {
         lockWorkflow(owner, id);
         var draft = load(owner, id);
         checkRevision(revision, draft);
-        ensureValid(activationIssues(draft.definition()));
+        ensureValid(activationIssues(owner, draft.definition()));
         if (draft.activeRevision() != null && draft.activeRevision() == revision) return draft;
 
         int version = draft.activeVersion() == null ? 1 : draft.activeVersion() + 1;
@@ -144,9 +147,14 @@ class WorkflowBuilder {
         if (!issues.isEmpty()) throw new InvalidDefinition(issues);
     }
 
-    List<Issue> activationIssues(WorkflowDefinition definition) {
+    List<Issue> activationIssues(UUID owner, WorkflowDefinition definition) {
         var issues = new java.util.ArrayList<>(definition.activationIssues());
         issues.addAll(providers.configurationIssues(definition));
+        for (var node : definition.nodes()) {
+            if (node.config().connectionId() != null && connections.forStep(owner, node).isEmpty()) {
+                issues.add(new Issue(node.id(), "connectionId", WorkflowConnections.UNAVAILABLE));
+            }
+        }
         return issues;
     }
 

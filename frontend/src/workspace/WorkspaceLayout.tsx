@@ -20,6 +20,7 @@ export function WorkspaceLayout() {
   const builder = /^\/workflows\/[^/]+\/builder\/?$/.test(pathname)
   const executionDetails = /^\/executions\/[^/]+\/?$/.test(pathname)
   const executions = pathname.replace(/\/+$/, '') === '/executions'
+  const connections = pathname.replace(/\/+$/, '') === '/connections'
 
   useEffect(() => {
     let current = true
@@ -47,13 +48,14 @@ export function WorkspaceLayout() {
         <NavLink to="/dashboard"><House />Dashboard</NavLink>
         <NavLink to="/workflows"><Network />My Workflows</NavLink>
         <NavLink to="/executions"><CirclePlay />Executions</NavLink>
-        <span aria-disabled="true" title="Coming soon"><Plug />Connections</span>
+        <NavLink to="/connections"><Plug />Connections</NavLink>
         <span aria-disabled="true" title="Coming soon"><Settings />Settings</span>
       </nav>
     </aside>
     <div className="workspace-main">
       <header className="workspace-header" data-builder={builder}>
-        <h1>{builder ? 'Visual Workflow Builder' : workflows ? 'My Workflows' : executionDetails ? 'Run Details' : executions ? 'Execution History' : 'Dashboard'}</h1>
+        <h1>{builder ? 'Visual Workflow Builder' : workflows ? 'My Workflows' : executionDetails ? 'Run Details'
+          : executions ? 'Execution History' : connections ? 'Connections' : 'Dashboard'}</h1>
         {workflows && <WorkspaceSearch />}
         <ProfileMenu account={account} endSession={endSession} />
       </header>
