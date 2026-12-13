@@ -71,6 +71,11 @@ class ExecutionAccessTest {
     }
 
     @Test
+    void deploymentHealthIsReachableWithoutSigningIn() throws Exception {
+        assertThat(new Browser().json("GET", "/api/health", null, 200).path("status").asText()).isEqualTo("UP");
+    }
+
+    @Test
     void summaryAndEmailUseTheSelectedOutcomeAndApprovedStepOutput() throws Exception {
         providerRequests.clear();
         providerRecovered.set(false);

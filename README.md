@@ -83,6 +83,20 @@ The **Dashboard** shows the past seven days of run counts, success rate, and ave
 
 ## GitHub Actions and release downloads
 
-**FlowForge CI and Delivery** runs on pull requests into `main`, pushes to `main`, and pushes of version tags such as `v0.1.0`. The workflow starts a fresh PostgreSQL database, checks that the database-backed tests actually ran, builds the backend JAR, and type-checks and builds the frontend. CI uses simulated provider responses and requires no live provider keys.
+**FlowForge CI and Delivery** runs on pull requests into `main`, pushes to `main`, and pushes of version tags such as `v0.1.0`. The workflow starts a fresh PostgreSQL database, checks that the database-backed tests actually ran, builds the backend JAR, and type-checks and builds the frontend. It then starts a disposable Docker stack and checks the health endpoint and Dashboard route through Caddy. CI requires no live provider keys.
 
 Open the pull request's **Checks** tab or the repository's **Actions** tab to see the result and logs. For a version tag, a passing run also provides a `flowforge-<tag>` download under **Artifacts**. It contains `backend/flowforge-core.jar` and the static frontend in `frontend/`. The download is ready for a separate deployment step. To host it, run the JAR with Java 21 and a configured PostgreSQL database, and serve the frontend with single-page app routing and the same-origin backend routes shown in `frontend/vite.config.ts`.
+
+## Run the deployment locally with Docker
+
+1. Start Docker Desktop, then copy the sample deployment settings and start the stack from the repo root.
+
+   ```powershell
+   Copy-Item deploy.env.example .env.deploy
+   docker compose --env-file .env.deploy -f compose.deploy.yaml up -d --build
+   ```
+
+2. Open [FlowForge](http://localhost:8088/login). Check [application health](http://localhost:8088/api/health) for `UP`. The deployment has its own PostgreSQL volume. You can sign up with a new test account and demo the API Call, Data Process, and Condition steps. Set any live provider credentials in `.env.deploy` if you want to test AI Summary or Send Email.
+3. Stop the demo with `docker compose --env-file .env.deploy -f compose.deploy.yaml down`. This keeps the deployment database volume for the next start.
+
+For a public Linux host with Docker Compose, point your domain at the server and allow inbound TCP ports 80 and 443. In `.env.deploy`, set `FLOWFORGE_SITE_ADDRESS` to the domain, `FLOWFORGE_PUBLIC_ORIGIN` to its HTTPS URL, and `FLOWFORGE_SECURE_COOKIES=true`. Set `FLOWFORGE_DEPLOY_BIND=0.0.0.0`, `FLOWFORGE_DEPLOY_HTTP_PORT=80`, and `FLOWFORGE_DEPLOY_HTTPS_PORT=443`. Use a new database password and set the published policy URLs and version. Run the same Compose start command from the tested checkout. If you enable Google sign-in, register the matching hosted callback URI from the authentication section. Caddy serves the frontend and HTTPS, and PostgreSQL stays on the Docker network.
