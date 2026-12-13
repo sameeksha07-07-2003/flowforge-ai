@@ -110,34 +110,38 @@ class ExecutionStore {
     }
 
     private boolean recover(Job job, Instant now) {
-        var interrupted = progress(job.id()).stream().filter(step -> step.status() == StepStatus.RUNNING).findFirst();
-        if (interrupted.isEmpty()) return true;
-        var step = interrupted.get();
-        if (!safeToRepeat(job, step.id())) {
+        var interrupted = progress(job.id()).stream().filter(step -> step.status() == StepStatus.RUNNING).toList();
+        if (interrupted.stream().anyMatch(step -> !safeToRepeat(job, step.id()))) {
             finish(job, RunStatus.NEEDS_REVIEW, UNKNOWN_OUTCOME, now);
             return false;
         }
-        boolean retry = step.retries() < MAX_STEP_RETRIES;
-        String detail = retry ? "Worker stopped during this attempt. The step can safely be retried."
-                : "The worker stopped and this step has no automatic retries left.";
-        finishStep(job, step.id(), step.attempts(), retry ? StepStatus.PENDING : StepStatus.FAILED,
-                new HttpActivity.Result(null, null, detail, false), now, null);
+        for (var step : interrupted) {
+            boolean retry = step.retries() < MAX_STEP_RETRIES;
+            String detail = retry ? "Worker stopped during this attempt. The step can safely be retried."
+                    : "The worker stopped and this step has no automatic retries left.";
+            finishStep(job, step.id(), step.attempts(), retry ? StepStatus.PENDING : StepStatus.FAILED,
+                    new HttpActivity.Result(null, null, detail, false), now, null);
+        }
         return true;
     }
 
     private boolean safeToRepeat(Job job, UUID step) {
-        return job.definition().nodes().stream().filter(node -> node.id().equals(step)).anyMatch(node -> switch (node.type()) {
+        return job.definition().nodes().stream().filter(node -> node.id().equals(step)).anyMatch(ExecutionStore::safeToRepeat);
+    }
+
+    static boolean safeToRepeat(WorkflowDefinition.Node node) {
+        return switch (node.type()) {
             case "DATA_PROCESS", "CONDITION" -> true;
             case "API_CALL" -> HttpActivity.replayable(node.config().method());
             default -> false;
-        });
+        };
     }
 
     List<Progress> progress(UUID run) {
-        return jdbc.sql("SELECT step_id, status, attempt_count, retry_count, output_preview, detail FROM workflow_run_steps WHERE run_id = :run")
+        return jdbc.sql("SELECT step_id, status, attempt_count, retry_count, output_preview, detail, next_retry_at FROM workflow_run_steps WHERE run_id = :run")
                 .param("run", run).query((rs, row) -> new Progress(rs.getObject("step_id", UUID.class),
                         StepStatus.valueOf(rs.getString("status")), rs.getInt("attempt_count"), rs.getInt("retry_count"),
-                        rs.getString("output_preview"), rs.getString("detail"))).list();
+                        rs.getString("output_preview"), rs.getString("detail"), instant(rs, "next_retry_at"))).list();
     }
 
     boolean shouldStop(Job job, Instant now) {
@@ -198,10 +202,13 @@ class ExecutionStore {
                 .param("finished", status.terminal() ? timestamp(now) : null).param("retry", timestamp(retryAt))
                 .param("response", result.statusCode()).param("output", result.output()).param("detail", result.detail())
                 .param("increment", retryAt != null || status == StepStatus.PENDING ? 1 : 0).update();
-        if (retryAt != null) {
-            jdbc.sql("UPDATE workflow_runs SET status = 'WAITING_RETRY', next_attempt_at = :next, lease_until = NULL, lease_token = NULL WHERE id = :run")
-                    .param("run", job.id()).param("next", timestamp(retryAt)).update();
-        }
+    }
+
+    void waitForRetry(Job job, Instant retryAt, Instant now) {
+        int updated = owned("""
+                UPDATE workflow_runs SET status = 'WAITING_RETRY', next_attempt_at = :next, lease_until = NULL, lease_token = NULL WHERE
+                """ + OWNED, job, now).param("next", timestamp(retryAt)).update();
+        if (updated == 0) throw new LeaseLost();
     }
 
     @Transactional
@@ -211,7 +218,7 @@ class ExecutionStore {
                 INSERT INTO workflow_run_steps (run_id, step_id, status, finished_at, detail)
                 VALUES (:run, :step, 'SKIPPED', :now, 'The required predecessor outcome did not occur.')
                 ON CONFLICT (run_id, step_id) DO UPDATE SET status = 'SKIPPED', finished_at = EXCLUDED.finished_at,
-                    detail = EXCLUDED.detail
+                    detail = EXCLUDED.detail, next_retry_at = NULL
                 """).param("run", job.id()).param("step", step).param("now", timestamp(now)).update();
     }
 
@@ -317,7 +324,7 @@ class ExecutionStore {
     static final class LeaseLost extends RuntimeException {}
 
     record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition) {}
-    record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail) {}
+    record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail, Instant retryAt) {}
     private record Claim(Job job, boolean interrupted) {}
     private record Active(Integer version) {}
     private record Schedule(UUID workflow, int version, Instant dueAt, WorkflowDefinition definition) {}

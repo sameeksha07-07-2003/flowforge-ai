@@ -34,6 +34,7 @@ flowforge:
     openai-key: ${OPENAI_API_KEY:}
     openai-model: ${FLOWFORGE_OPENAI_MODEL:gpt-5.4-mini}
     ollama-model: ${FLOWFORGE_OLLAMA_MODEL:qwen2.5:1.5b}
+    ollama-origin: ${FLOWFORGE_OLLAMA_ORIGIN:http://127.0.0.1:11434}
     resend-key: ${FLOWFORGE_WORKFLOW_RESEND_API_KEY:}
     resend-fallback-key: ${RESEND_API_KEY:}
     email-from: ${FLOWFORGE_WORKFLOW_EMAIL_FROM:}

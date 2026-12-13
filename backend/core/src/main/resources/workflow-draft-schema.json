@@ -1,0 +1,62 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "description", "nodes", "edges"],
+  "properties": {
+    "name": {"type": "string"},
+    "description": {"type": "string"},
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "name", "method", "url", "sourceIndex", "instructions", "recipient", "subject", "message", "includeFailureDetails", "mappings", "rule"],
+        "properties": {
+          "type": {"type": "string", "enum": ["API_CALL", "DATA_PROCESS", "CONDITION", "AI_SUMMARY", "SEND_EMAIL"]},
+          "name": {"type": "string"},
+          "method": {"type": "string", "enum": ["", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
+          "url": {"type": "string"},
+          "sourceIndex": {"type": "integer"},
+          "instructions": {"type": "string"},
+          "recipient": {"type": "string"},
+          "subject": {"type": "string"},
+          "message": {"type": "string"},
+          "includeFailureDetails": {"type": "boolean"},
+          "mappings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "name"],
+              "properties": {"path": {"type": "string"}, "name": {"type": "string"}}
+            }
+          },
+          "rule": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["path", "operator", "valueType", "value"],
+            "properties": {
+              "path": {"type": "string"},
+              "operator": {"type": "string", "enum": ["EQ", "NE", "GT", "GTE", "LT", "LTE"]},
+              "valueType": {"type": "string", "enum": ["NUMBER", "TEXT", "BOOLEAN"]},
+              "value": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to", "outcome"],
+        "properties": {
+          "from": {"type": "integer"},
+          "to": {"type": "integer"},
+          "outcome": {"type": "string", "enum": ["SUCCESS", "FAILURE", "TRUE", "FALSE"]}
+        }
+      }
+    }
+  }
+}

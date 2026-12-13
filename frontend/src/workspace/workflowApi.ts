@@ -27,6 +27,7 @@ export const workflowApi = {
   },
   stats: (signal: AbortSignal) => apiRequest<WorkflowStats>(`${path}/stats`, { signal }),
   create: (fields: WorkflowFields) => apiMutation<Workflow>(path, 'POST', fields),
+  createAiDraft: (prompt: string) => apiMutation<{ id: string }>(`${path}/ai-draft`, 'POST', { prompt }),
   update: (workflow: Workflow, fields: WorkflowFields) =>
     apiMutation<Workflow>(`${path}/${workflow.id}`, 'PATCH', { ...fields, revision: workflow.revision }),
   remove: (id: string) => apiMutation<void>(`${path}/${id}`, 'DELETE'),

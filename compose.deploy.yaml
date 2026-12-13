@@ -40,8 +40,20 @@ services:
       FLOWFORGE_WORKFLOW_RESEND_API_KEY: ${FLOWFORGE_WORKFLOW_RESEND_API_KEY:-}
       FLOWFORGE_WORKFLOW_EMAIL_FROM: ${FLOWFORGE_WORKFLOW_EMAIL_FROM:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      FLOWFORGE_AI_SUMMARY_PROVIDER: ${FLOWFORGE_AI_SUMMARY_PROVIDER:-openai}
+      FLOWFORGE_OLLAMA_MODEL: ${FLOWFORGE_OLLAMA_MODEL:-qwen2.5:1.5b}
+      FLOWFORGE_OLLAMA_ORIGIN: http://ollama:11434
       FLOWFORGE_HTTP_ALLOWED_HOSTS: ${FLOWFORGE_HTTP_ALLOWED_HOSTS:-jsonplaceholder.typicode.com}
       FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY: ${FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY:-}
+
+  ollama:
+    image: ollama/ollama:0.40.22
+    profiles: [ollama]
+    restart: unless-stopped
+    environment:
+      OLLAMA_NO_CLOUD: '1'
+    volumes:
+      - ollama-models:/root/.ollama
 
   web:
     build: ./frontend
@@ -60,3 +72,4 @@ volumes:
   deploy-postgres:
   caddy-data:
   caddy-config:
+  ollama-models:

@@ -3,10 +3,15 @@ package com.flowforgeai.workflow;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 import com.flowforgeai.workflow.ExecutionStore.Job;
@@ -23,6 +28,7 @@ import org.springframework.stereotype.Component;
 @Component
 @ConditionalOnProperty(name = "flowforge.workflow.jobs-enabled", havingValue = "true", matchIfMissing = true)
 class ExecutionJobs {
+    private static final int MAX_PARALLEL_STEPS = 3;
     private final ExecutionStore store;
     private final HttpActivity http;
     private final WorkflowActivityProviders providers;
@@ -57,8 +63,8 @@ class ExecutionJobs {
 
     private void execute(Job job) {
         activeLease = new LeaseRenewal(job, Instant.now().plusSeconds(90));
-        try {
-            run(job);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            run(job, workers);
         } catch (LeaseLost ignored) {
             // An expired worker must leave all further updates to the new lease holder.
         } catch (RuntimeException failure) {
@@ -72,7 +78,7 @@ class ExecutionJobs {
         }
     }
 
-    private void run(Job job) {
+    private void run(Job job, ExecutorService workers) {
         var progress = new HashMap<UUID, Progress>();
         store.progress(job.id()).forEach(step -> progress.put(step.id(), step));
         var routes = new WorkflowRoutes(job.definition());
@@ -81,44 +87,81 @@ class ExecutionJobs {
 
         while (!remaining.isEmpty()) {
             if (cancelIfRequested(job)) return;
-            var next = remaining.stream().filter(step -> routes.incoming(step.id())
-                    .keySet().stream().allMatch(parent -> terminal(progress.get(parent)))).findFirst();
-            if (next.isEmpty()) {
-                store.finish(job, RunStatus.FAILED, "The workflow graph could not be resolved.", Instant.now());
+            Instant now = Instant.now();
+            var ready = remaining.stream().filter(step -> routes.incoming(step.id())
+                    .keySet().stream().allMatch(parent -> terminal(progress.get(parent))))
+                    .filter(step -> !now.isBefore(retryAt(progress.get(step.id())))).toList();
+            if (ready.isEmpty()) {
+                var nextRetry = progress.values().stream().filter(step -> step.status() == StepStatus.WAITING_RETRY)
+                        .map(Progress::retryAt).min(Instant::compareTo);
+                if (nextRetry.isPresent()) store.waitForRetry(job, nextRetry.get(), now);
+                else store.finish(job, RunStatus.FAILED, "The workflow graph could not be resolved.", now);
                 return;
             }
-            var step = next.get();
-            var incoming = routes.incoming(step.id());
-            var selectedParents = incoming.entrySet().stream().filter(parent -> routes.selected(parent.getKey(), parent.getValue(), progress))
-                    .map(Map.Entry::getKey).collect(Collectors.toSet());
-            boolean runStep = routes.selected(step.id(), progress) && (incoming.isEmpty() || !selectedParents.isEmpty())
-                    && selectedParents.stream().allMatch(parent -> incoming.get(parent).stream()
-                    .anyMatch(edge -> WorkflowRoutes.matches(progress.get(parent), edge.outcome())));
-            if (runStep) {
-                int retries = progress.containsKey(step.id()) ? progress.get(step.id()).retries() : 0;
-                Instant started = Instant.now();
-                int attempt = store.beginStep(job, step.id(), started);
-                activeLease = new LeaseRenewal(job, started.plusSeconds(90));
-                if (cancelIfRequested(job)) return;
-                var result = activity(job, step, selectedParents, progress);
-                Instant now = Instant.now();
-                boolean waiting = !result.succeeded() && result.retryable() && retries < ExecutionStore.MAX_STEP_RETRIES
-                        && "API_CALL".equals(step.type()) && HttpActivity.replayable(step.config().method()) && !store.shouldStop(job, now);
-                StepStatus status = result.succeeded() ? StepStatus.SUCCEEDED : waiting ? StepStatus.WAITING_RETRY : StepStatus.FAILED;
-                store.finishStep(job, step.id(), attempt, status, result, now,
-                        waiting ? now.plusSeconds(retrySeconds * (retries + 1)) : null);
-                if (waiting) return;
-                progress.put(step.id(), new Progress(step.id(), status, attempt, retries, result.output(), result.detail()));
-            } else {
-                store.skipStep(job, step.id(), Instant.now());
-                progress.put(step.id(), new Progress(step.id(), StepStatus.SKIPPED, 0, 0, null, null));
-            }
-            remaining.remove(step);
+            var first = ready.getFirst();
+            var batch = ExecutionStore.safeToRepeat(first)
+                    ? ready.stream().takeWhile(ExecutionStore::safeToRepeat).limit(MAX_PARALLEL_STEPS).toList() : List.of(first);
+            activeLease = new LeaseRenewal(job, now.plusSeconds(90));
+            runBatch(job, batch, routes, progress, workers);
+            remaining.removeIf(step -> terminal(progress.get(step.id())));
         }
         if (cancelIfRequested(job)) return;
         boolean failed = progress.values().stream().anyMatch(step -> step.status() == StepStatus.FAILED);
         store.finish(job, failed ? RunStatus.FAILED : RunStatus.SUCCEEDED,
                 failed ? "At least one activity failed." : null, Instant.now());
+    }
+
+    private void runBatch(Job job, List<WorkflowDefinition.Node> batch, WorkflowRoutes routes,
+                          Map<UUID, Progress> progress, ExecutorService workers) {
+        var previous = Map.copyOf(progress);
+        var work = new ArrayList<Callable<Progress>>();
+        for (var step : batch) {
+            var incoming = routes.incoming(step.id());
+            var selectedParents = incoming.entrySet().stream().filter(parent -> routes.selected(parent.getKey(), parent.getValue(), previous))
+                    .map(Map.Entry::getKey).collect(Collectors.toSet());
+            boolean runStep = routes.selected(step.id(), previous) && (incoming.isEmpty() || !selectedParents.isEmpty())
+                    && selectedParents.stream().allMatch(parent -> incoming.get(parent).stream()
+                    .anyMatch(edge -> WorkflowRoutes.matches(previous.get(parent), edge.outcome())));
+            if (runStep) {
+                work.add(() -> runStep(job, step, selectedParents, previous));
+            } else {
+                store.skipStep(job, step.id(), Instant.now());
+                progress.put(step.id(), new Progress(step.id(), StepStatus.SKIPPED, 0, 0, null, null, null));
+            }
+        }
+        try {
+            for (var completed : workers.invokeAll(work)) {
+                Progress result = completed.get();
+                if (result != null) progress.put(result.id(), result);
+            }
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RuntimeException cause) throw cause;
+            throw new IllegalStateException("The activity worker stopped.", failure.getCause());
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            throw new LeaseLost();
+        }
+    }
+
+    private Progress runStep(Job job, WorkflowDefinition.Node step, Set<UUID> incoming, Map<UUID, Progress> previous) {
+        Instant started = Instant.now();
+        if (store.shouldStop(job, started)) return null;
+        Progress last = previous.get(step.id());
+        int retries = last == null ? 0 : last.retries();
+        int attempt = store.beginStep(job, step.id(), started);
+        if (store.shouldStop(job, Instant.now())) return null;
+        var result = activity(job, step, incoming, previous);
+        Instant now = Instant.now();
+        boolean waiting = !result.succeeded() && result.retryable() && retries < ExecutionStore.MAX_STEP_RETRIES
+                && "API_CALL".equals(step.type()) && HttpActivity.replayable(step.config().method()) && !store.shouldStop(job, now);
+        StepStatus status = result.succeeded() ? StepStatus.SUCCEEDED : waiting ? StepStatus.WAITING_RETRY : StepStatus.FAILED;
+        Instant retryAt = waiting ? now.plusSeconds(retrySeconds * (retries + 1)) : null;
+        store.finishStep(job, step.id(), attempt, status, result, now, retryAt);
+        return new Progress(step.id(), status, attempt, waiting ? retries + 1 : retries, result.output(), result.detail(), retryAt);
+    }
+
+    private static Instant retryAt(Progress progress) {
+        return progress == null || progress.retryAt() == null ? Instant.MIN : progress.retryAt();
     }
 
     private Result activity(Job job, WorkflowDefinition.Node step, Set<UUID> incoming, Map<UUID, Progress> progress) {

@@ -118,8 +118,6 @@
 .workspace-secondary:hover:not(:disabled) { background: #f0e6fc; }
 .workspace-danger { color: #fff; background: #c6223c; }
 .workspace-danger:hover:not(:disabled) { background: #aa1930; }
-.workspace-unavailable:disabled { cursor: default; opacity: 1; color: #67547f; border-color: #d7c6f0; }
-.workspace-unavailable small { color: #6e5b86; font-size: 11px; font-weight: 600; }
 
 .workspace-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .workspace-stat { display: flex; align-items: center; gap: 12px; min-height: 83px; padding: 13px; border: 1px solid #ffffffcf; border-radius: 15px; background: var(--stat-bg); box-shadow: 0 3px 9px #45247615; }

@@ -21,14 +21,16 @@ class WorkflowBuilder {
     private final WorkflowActivityProviders providers;
     private final WorkflowAudit audit;
     private final WorkflowConnections connections;
+    private final Workflows workflows;
 
     WorkflowBuilder(JdbcClient jdbc, JsonMapper json, WorkflowActivityProviders providers, WorkflowAudit audit,
-                    WorkflowConnections connections) {
+                    WorkflowConnections connections, Workflows workflows) {
         this.jdbc = jdbc;
         this.json = json;
         this.providers = providers;
         this.audit = audit;
         this.connections = connections;
+        this.workflows = workflows;
     }
 
     BuilderState load(UUID owner, UUID id) {
@@ -54,6 +56,12 @@ class WorkflowBuilder {
                             next == null ? null : next.toInstant(), rs.getString("active_time_zone"), rs.getBoolean("schedule_paused"));
                 })
                 .optional().orElseThrow(WorkflowController::unavailable);
+    }
+
+    @Transactional
+    public BuilderState createGeneratedDraft(UUID owner, WorkflowDraftGenerator.Draft draft) {
+        var workflow = workflows.create(owner, draft.name(), draft.description());
+        return save(owner, workflow.id(), 0, draft.definition());
     }
 
     @Transactional

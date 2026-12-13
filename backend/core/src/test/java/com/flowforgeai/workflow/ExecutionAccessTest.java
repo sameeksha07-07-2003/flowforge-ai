@@ -17,8 +17,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -63,6 +66,12 @@ class ExecutionAccessTest {
     private static final String API_KEY = "test-saved-api-key";
     private static final String ROTATED_KEY = "test-rotated-api-key";
     private static final String EMAIL_KEY = "test-saved-email-key";
+    private static final String GENERATED_PLAN = """
+            {"name":"Summarize a post","description":"A generated workflow draft.","nodes":[
+              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1},
+              {"type":"AI_SUMMARY","name":"Summarize","instructions":"Write one sentence.","sourceIndex":0}
+            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"}]}
+            """;
     @LocalServerPort int port;
     @Autowired JdbcClient jdbc;
     @Autowired ExecutionStore store;
@@ -277,8 +286,11 @@ class ExecutionAccessTest {
     void staleWorkerCannotSaveOverAnotherClaimAndAnInterruptedGetCanRetry() throws Exception {
         var owner = authenticated("Read Recovery Owner");
         UUID source = UUID.randomUUID();
-        var job = interruptedRun(owner, List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24)), List.of());
+        UUID sibling = UUID.randomUUID();
+        var job = interruptedRun(owner, List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24),
+                apiStep(sibling, "Fetch Again", FIRST_POST, 24, 150)), List.of());
         seedAttempt(job.id(), source, "RUNNING", null);
+        seedAttempt(job.id(), sibling, "RUNNING", null);
         jdbc.sql("UPDATE workflow_runs SET lease_token = :token WHERE id = :run")
                 .param("token", UUID.randomUUID()).param("run", job.id()).update();
         assertThatThrownBy(() -> store.finishStep(job, source, 1, ExecutionStore.StepStatus.SUCCEEDED,
@@ -288,8 +300,34 @@ class ExecutionAccessTest {
 
         var run = await(owner, job.id().toString(), "SUCCEEDED");
         assertThat(activity(run, source).path("attemptCount").asInt()).isEqualTo(2);
+        assertThat(activity(run, sibling).path("attemptCount").asInt()).isEqualTo(2);
         assertThat(activity(run, source).path("outputPreview").asText()).isEqualTo(POST_JSON);
         assertThat(run.path("attempts").get(0).path("detail").asText()).contains("Worker stopped");
+    }
+
+    @Test
+    void independentReadsOverlapAndTheirJoinWaitsForARetry() throws Exception {
+        var owner = authenticated("Parallel Workflow Owner");
+        UUID left = UUID.randomUUID();
+        UUID right = UUID.randomUUID();
+        UUID join = UUID.randomUUID();
+        var mapped = providerStep(join, "DATA_PROCESS", Map.of("name", "Keep Post ID", "sourceStepId", left,
+                "mappings", List.of(Map.of("path", "/id", "name", "postId"))));
+        var job = interruptedRun(owner, List.of(step(left, "Read Left", "/parallel-left", 24, 24),
+                step(right, "Read Right", "/parallel-right", 24, 150), mapped),
+                List.of(edge(left, join, "SUCCESS"), edge(right, join, "SUCCESS")));
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "SUCCEEDED");
+        var leftResult = activity(run, left);
+        var rightResult = activity(run, right);
+        var joinResult = activity(run, join);
+        assertThat(leftResult.path("attemptCount").asInt()).isEqualTo(2);
+        assertThat(rightResult.path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(joinResult.path("outputPreview").asText()).isEqualTo("{\"postId\":1}");
+        assertThat(Instant.parse(joinResult.path("startedAt").asText()))
+                .isAfterOrEqualTo(Instant.parse(leftResult.path("finishedAt").asText()))
+                .isAfterOrEqualTo(Instant.parse(rightResult.path("finishedAt").asText()));
     }
 
     @Test
@@ -550,6 +588,27 @@ class ExecutionAccessTest {
         assertThat(isolated.path("recentActivity").size()).isZero();
     }
 
+    @Test
+    void aiCreatesAnEditableManualDraftAndRejectsAnInvalidGraph() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("AI Draft Owner");
+        var draft = owner.json("POST", "/api/workflows/ai-draft", Map.of("prompt", "Read the sample post and summarize it."), 201);
+        assertThat(draft.path("status").asText()).isEqualTo("DRAFT");
+        assertThat(draft.path("activeVersion").isNull()).isTrue();
+        assertThat(draft.path("definition").path("trigger").path("mode").asText()).isEqualTo("MANUAL");
+        var steps = draft.path("definition").path("nodes");
+        assertThat(steps.get(1).path("config").path("sourceStepId").asText()).isEqualTo(steps.get(0).path("id").asText());
+        assertThat(providerRequests.remove().body().path("text").path("format").path("name").asText()).isEqualTo("workflow_draft");
+        assertThat(providerRequests).isEmpty();
+        String workflow = "/api/workflows/" + draft.path("id").asText();
+        assertThat(owner.request("POST", workflow + "/run", null, null).statusCode()).isEqualTo(409);
+        assertThat(owner.request("POST", "/api/workflows/ai-draft", Map.of("prompt", "Test an invalid cycle."), null).statusCode()).isEqualTo(422);
+        assertThat(owner.json("GET", "/api/workflows", null, 200).path("total").asLong()).isEqualTo(1);
+        owner.json("POST", workflow + "/activate", Map.of("revision", draft.path("draftRevision").asInt()), 200);
+        String run = owner.json("POST", workflow + "/run", null, 202).path("runId").asText();
+        await(owner, run, "SUCCEEDED");
+    }
+
     private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {
         return apiStep(id, name, "https://example.com" + path, x, y);
     }
@@ -633,8 +692,13 @@ class ExecutionAccessTest {
         @Bean RestClientCustomizer simulatedProviders(BlockingQueue<ProviderRequest> requests) {
             return builder -> builder.requestInterceptor((request, body, execution) -> {
                 var uri = request.getURI();
+                var input = JSON.readTree(body);
+                boolean generating = "workflow_draft".equals(input.path("text").path("format").path("name").asText());
                 String response = switch (uri.toString()) {
-                    case "https://api.openai.com/v1/responses" -> """
+                    case "https://api.openai.com/v1/responses" -> generating ? JSON.writeValueAsString(Map.of("status", "completed",
+                            "output", List.of(Map.of("type", "message", "content", List.of(Map.of("type", "output_text", "text",
+                                    input.path("input").asText().contains("invalid cycle")
+                                            ? GENERATED_PLAN.replace("\"to\":1", "\"to\":0") : GENERATED_PLAN)))))) : """
                             {"status":"completed","output":[{"type":"message","content":[
                                 {"type":"output_text","text":"Sales summary from the API."}]}]}
                             """;
@@ -642,13 +706,15 @@ class ExecutionAccessTest {
                     default -> throw new java.io.IOException("Unexpected provider request in test.");
                 };
                 requests.add(new ProviderRequest(uri, request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION),
-                        request.getHeaders().getFirst("Idempotency-Key"), JSON.readTree(body)));
+                        request.getHeaders().getFirst("Idempotency-Key"), input));
                 var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
                 result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
                 return result;
             });
         }
         @Bean @Primary HttpActivity testActivity(AtomicBoolean recovered) {
+            var parallelReads = new CountDownLatch(2);
+            var leftAttempts = new AtomicInteger();
             return (call, bearer) -> switch (call.url()) {
                 case AUTHENTICATED_API -> ("HEAD".equals(call.method()) ? API_KEY : ROTATED_KEY).equals(bearer)
                         ? new HttpActivity.Result(200, "{\"authorization\":\"Bearer " + bearer + "\"}", null, false)
@@ -658,6 +724,20 @@ class ExecutionAccessTest {
                 case "https://example.com/decision-source" -> new HttpActivity.Result(200, """
                         {"post":{"id":1,"title":"First post","tags":["news"],"a/b":true,"nullable":null},"unused":"ignored"}
                         """, null, false);
+                case "https://example.com/parallel-left", "https://example.com/parallel-right" -> {
+                    boolean retry = call.url().endsWith("parallel-left") && leftAttempts.incrementAndGet() == 1;
+                    parallelReads.countDown();
+                    try {
+                        if (!parallelReads.await(3, TimeUnit.SECONDS)) {
+                            yield new HttpActivity.Result(500, null, "The other read did not start concurrently.", false);
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        yield new HttpActivity.Result(null, null, "The test read was interrupted.", false);
+                    }
+                    yield retry ? new HttpActivity.Result(503, null, "Simulate a retry.", true)
+                            : new HttpActivity.Result(200, POST_JSON, null, false);
+                }
                 default -> call.url().endsWith("/transient") && !recovered.get()
                         ? new HttpActivity.Result(503, null, "Test provider unavailable.", true)
                         : new HttpActivity.Result(200, "{\"stub\":true}", null, false);

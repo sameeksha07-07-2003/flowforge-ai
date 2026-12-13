@@ -20,6 +20,12 @@ import tools.jackson.databind.JsonNode;
 
 @Component
 class WorkflowActivityProviders {
+    private static final String DRAFT_EXAMPLE = """
+            {"name":"News summary","description":"Fetch and summarize the news.","nodes":[
+              {"type":"API_CALL","name":"Fetch news","sourceIndex":-1,"method":"GET","url":"https://example.com/news"},
+              {"type":"AI_SUMMARY","name":"Summarize news","sourceIndex":0,"instructions":"Write a short summary."}
+            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"}]}
+            """;
     private final RestClient summaryClient;
     private final RestClient resend;
     private final String summaryProvider;
@@ -33,6 +39,7 @@ class WorkflowActivityProviders {
                               @Value("${flowforge.workflow.openai-key:}") String openAiKey,
                               @Value("${flowforge.workflow.openai-model:gpt-5.4-mini}") String openAiModel,
                               @Value("${flowforge.workflow.ollama-model:qwen2.5:1.5b}") String ollamaModel,
+                              @Value("${flowforge.workflow.ollama-origin:http://127.0.0.1:11434}") String ollamaOrigin,
                               @Value("${flowforge.workflow.resend-key:}") String resendKey,
                               @Value("${flowforge.workflow.resend-fallback-key:}") String resendFallbackKey,
                               @Value("${flowforge.workflow.email-from:}") String sender) {
@@ -48,7 +55,7 @@ class WorkflowActivityProviders {
         if (usesOllama()) {
             var localFactory = new JdkClientHttpRequestFactory(http);
             localFactory.setReadTimeout(Duration.ofSeconds(60));
-            summaryClient = builder.clone().baseUrl("http://127.0.0.1:11434").requestFactory(localFactory).build();
+            summaryClient = builder.clone().baseUrl(ollamaOrigin).requestFactory(localFactory).build();
         } else {
             summaryClient = builder.clone().baseUrl("https://api.openai.com").requestFactory(factory).build();
         }
@@ -86,17 +93,7 @@ class WorkflowActivityProviders {
             if (document == null || !"completed".equals(document.path("status").asText())) {
                 return unavailable(provider + " did not complete the summary.");
             }
-            var text = new StringBuilder();
-            for (JsonNode item : document.path("output")) {
-                if (!"message".equals(item.path("type").asText())) continue;
-                for (JsonNode content : item.path("content")) {
-                    if ("output_text".equals(content.path("type").asText())) {
-                        if (!text.isEmpty()) text.append('\n');
-                        text.append(content.path("text").asText());
-                    }
-                }
-            }
-            String summary = text.toString().replace("\0", "\ufffd").strip();
+            String summary = outputText(document).replace("\0", "\ufffd");
             if (summary.isEmpty()) return unavailable(provider + " returned no summary text.");
             return new Result(response.getStatusCode().value(), summary, null, false);
         } catch (RestClientResponseException rejected) {
@@ -108,6 +105,59 @@ class WorkflowActivityProviders {
             return unavailable(usesOllama() ? "Could not complete the local Ollama request. Check that Ollama is running."
                     : "Could not complete the OpenAI request.");
         }
+    }
+
+    Result generateDraft(String prompt, String instructions, JsonNode schema, JsonNode localSchema) {
+        String issue = summaryConfigurationIssue();
+        if (issue != null) return unavailable("Configure OpenAI or Ollama to create workflows with AI.");
+        try {
+            if (usesOllama()) {
+                var document = summaryClient.post().uri("/api/chat").contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("model", summaryModel, "stream", false, "format", localSchema,
+                                "options", Map.of("temperature", 0, "num_predict", 2400),
+                                "messages", List.of(Map.of("role", "system", "content", instructions),
+                                        Map.of("role", "user", "content", "Fetch https://example.com/news and write a short AI summary."),
+                                        Map.of("role", "assistant", "content", DRAFT_EXAMPLE),
+                                        Map.of("role", "user", "content", prompt))))
+                        .retrieve().body(JsonNode.class);
+                if (document == null || !document.path("done").asBoolean() || "length".equals(document.path("done_reason").asText())) {
+                    return unavailable("Ollama did not complete the draft. Try a shorter description.");
+                }
+                return draftOutput(document.path("message").path("content").asText().strip());
+            }
+            var format = Map.of("type", "json_schema", "name", "workflow_draft", "strict", true, "schema", schema);
+            var document = summaryClient.post().uri("/v1/responses").headers(headers -> headers.setBearerAuth(openAiKey))
+                    .contentType(MediaType.APPLICATION_JSON).body(Map.of("model", summaryModel, "store", false,
+                            "max_output_tokens", 3000, "instructions", instructions, "input", prompt, "text", Map.of("format", format)))
+                    .retrieve().body(JsonNode.class);
+            if (document == null || !"completed".equals(document.path("status").asText())) {
+                return unavailable("OpenAI did not complete the draft. Try a shorter description.");
+            }
+            return draftOutput(outputText(document));
+        } catch (RestClientResponseException rejected) {
+            return providerFailure(usesOllama() ? "Ollama" : "OpenAI", rejected.getStatusCode().value());
+        } catch (RestClientException unavailable) {
+            return unavailable(usesOllama() ? "Check that the local Ollama server is running." : "Could not reach OpenAI to generate the draft.");
+        }
+    }
+
+    private static Result draftOutput(String value) {
+        return value.isEmpty() ? unavailable("The AI did not return a draft. Try a more specific description.")
+                : new Result(200, value, null, false);
+    }
+
+    private static String outputText(JsonNode document) {
+        var text = new StringBuilder();
+        for (JsonNode item : document.path("output")) {
+            if (!"message".equals(item.path("type").asText())) continue;
+            for (JsonNode content : item.path("content")) {
+                if ("output_text".equals(content.path("type").asText())) {
+                    if (!text.isEmpty()) text.append('\n');
+                    text.append(content.path("text").asText());
+                }
+            }
+        }
+        return text.toString().strip();
     }
 
     private boolean usesOllama() { return "ollama".equals(summaryProvider); }

@@ -75,6 +75,10 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 
 The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
 
+## Create with AI
+
+On **My Workflows**, choose **Create with AI** and describe the steps and branches you want. The configured OpenAI or Ollama model proposes a graph with a Manual trigger. FlowForge checks the graph and opens the saved draft in the Builder. Review the URLs, recipients, and conditions and fill in missing details. Use the normal validation and activation controls when you’re ready to run it.
+
 ## Saved connections
 
 Set `FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY` to one stable 32-byte Base64 key in the backend environment. Keep that value with your deployment secrets and database backups. On Windows, generate it locally with:
@@ -112,5 +116,16 @@ Open the pull request's **Checks** tab or the repository's **Actions** tab to se
 
 2. Open [FlowForge](http://localhost:8088/login). Check [application health](http://localhost:8088/api/health) for `UP`. The deployment has its own PostgreSQL volume. You can sign up with a new test account and demo the API Call, Data Process, and Condition steps. Set any live provider credentials in `.env.deploy` if you want to test AI Summary or Send Email.
 3. Stop the demo with `docker compose --env-file .env.deploy -f compose.deploy.yaml down`. This keeps the deployment database volume for the next start.
+
+To use Ollama for **AI Summary** and **Create with AI** on the Docker host, set `FLOWFORGE_AI_SUMMARY_PROVIDER=ollama` in `.env.deploy`. Start the optional Ollama container and download the model once. Use the same model name for the pull and `FLOWFORGE_OLLAMA_MODEL`.
+
+```sh
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile ollama up -d --build
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile ollama exec ollama ollama pull qwen2.5:1.5b
+```
+
+The model is kept in a Docker volume, and the Ollama API is available only on the Docker network. This uses the host's CPU and memory and requires no OpenAI key. Include `--profile ollama` when stopping or starting this stack.
+
+Within a run, up to three ready read-only API calls, Data Process steps, or Conditions can execute at the same time. A step with multiple incoming connections waits for the upstream steps to finish and then checks their required outcomes. AI calls, email, and API writes execute individually. Run Details show a separate attempt history for each step, including any retries.
 
 For a public Linux host with Docker Compose, point your domain at the server and allow inbound TCP ports 80 and 443. In `.env.deploy`, set `FLOWFORGE_SITE_ADDRESS` to the domain, `FLOWFORGE_PUBLIC_ORIGIN` to its HTTPS URL, and `FLOWFORGE_SECURE_COOKIES=true`. Set `FLOWFORGE_DEPLOY_BIND=0.0.0.0`, `FLOWFORGE_DEPLOY_HTTP_PORT=80`, and `FLOWFORGE_DEPLOY_HTTPS_PORT=443`. Use a new database password and set the published policy URLs and version. Run the same Compose start command from the tested checkout. If you enable Google sign-in, register the matching hosted callback URI from the authentication section. Caddy serves the frontend and HTTPS, and PostgreSQL stays on the Docker network.
