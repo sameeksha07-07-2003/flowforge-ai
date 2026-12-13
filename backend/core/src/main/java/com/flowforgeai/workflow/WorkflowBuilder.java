@@ -19,11 +19,13 @@ class WorkflowBuilder {
     private final JdbcClient jdbc;
     private final JsonMapper json;
     private final WorkflowActivityProviders providers;
+    private final WorkflowAudit audit;
 
-    WorkflowBuilder(JdbcClient jdbc, JsonMapper json, WorkflowActivityProviders providers) {
+    WorkflowBuilder(JdbcClient jdbc, JsonMapper json, WorkflowActivityProviders providers, WorkflowAudit audit) {
         this.jdbc = jdbc;
         this.json = json;
         this.providers = providers;
+        this.audit = audit;
     }
 
     BuilderState load(UUID owner, UUID id) {
@@ -100,6 +102,7 @@ class WorkflowBuilder {
                     ON CONFLICT (workflow_id) DO UPDATE SET version = EXCLUDED.version, next_run_at = EXCLUDED.next_run_at
                     """).param("id", id).param("version", version).param("next", next.atOffset(ZoneOffset.UTC)).update();
         }
+        audit.append(id, version, owner, WorkflowAudit.Action.ACTIVATED);
         return load(owner, id);
     }
 
@@ -115,10 +118,10 @@ class WorkflowBuilder {
     public BuilderState setSchedulePaused(UUID owner, UUID id, boolean paused) {
         lockWorkflow(owner, id);
         var schedule = jdbc.sql("""
-                SELECT s.paused, v.definition::text FROM workflow_schedules s
+                SELECT s.paused, s.version, v.definition::text FROM workflow_schedules s
                 JOIN workflow_versions v ON v.workflow_id = s.workflow_id AND v.version = s.version
                 WHERE s.workflow_id = :id
-                """).param("id", id).query((rs, row) -> new ScheduleState(rs.getBoolean("paused"),
+                """).param("id", id).query((rs, row) -> new ScheduleState(rs.getBoolean("paused"), rs.getInt("version"),
                 json.readValue(rs.getString("definition"), WorkflowDefinition.class).trigger())).optional()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "Activate a scheduled version first."));
         if (schedule.paused() != paused) {
@@ -126,6 +129,7 @@ class WorkflowBuilder {
             jdbc.sql("""
                     UPDATE workflow_schedules SET paused = :paused, next_run_at = coalesce(:next, next_run_at) WHERE workflow_id = :id
                     """).param("id", id).param("paused", paused).param("next", ExecutionStore.timestamp(next)).update();
+            audit.append(id, schedule.version(), owner, paused ? WorkflowAudit.Action.SCHEDULE_PAUSED : WorkflowAudit.Action.SCHEDULE_RESUMED);
         }
         return load(owner, id);
     }
@@ -149,7 +153,7 @@ class WorkflowBuilder {
     record BuilderState(UUID id, String name, Workflows.Status status, int draftRevision, Integer activeVersion,
                         Integer activeRevision, WorkflowDefinition definition, Instant nextRunAt, String activeTimeZone, boolean schedulePaused) {}
 
-    private record ScheduleState(boolean paused, WorkflowTrigger trigger) {}
+    private record ScheduleState(boolean paused, int version, WorkflowTrigger trigger) {}
 
     static final class InvalidDefinition extends RuntimeException {
         private final List<Issue> issues;

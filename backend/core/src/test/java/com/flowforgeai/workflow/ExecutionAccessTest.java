@@ -438,6 +438,7 @@ class ExecutionAccessTest {
         var paused = owner.json("PUT", schedule, Map.of("paused", true), 200);
         assertThat(paused.path("schedulePaused").asBoolean()).isTrue();
         assertThat(paused.path("nextRunAt").isNull()).isTrue();
+        owner.json("PUT", schedule, Map.of("paused", true), 200);
         makeScheduleDue(workflow);
         store.enqueueDue(Instant.now());
         assertThat(jdbc.sql("SELECT count(*) FROM workflow_runs WHERE workflow_id = :id AND invocation = 'SCHEDULED'")
@@ -451,6 +452,12 @@ class ExecutionAccessTest {
         var resumed = owner.json("PUT", schedule, Map.of("paused", false), 200);
         assertThat(resumed.path("schedulePaused").asBoolean()).isFalse();
         assertThat(Instant.parse(resumed.path("nextRunAt").asText())).isAfter(Instant.now());
+        var audit = owner.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity");
+        assertThat(audit.size()).isEqualTo(4);
+        assertThat(audit.get(0).path("action").asText()).isEqualTo("SCHEDULE_RESUMED");
+        assertThat(audit.get(0).path("version").asInt()).isEqualTo(2);
+        assertThat(audit.get(2).path("action").asText()).isEqualTo("SCHEDULE_PAUSED");
+        assertThat(audit.get(2).path("actorName").asText()).isEqualTo("Schedule Owner");
         makeScheduleDue(workflow);
         assertThat(await(owner, awaitScheduledRun(workflow), "SUCCEEDED").path("run").path("version").asInt()).isEqualTo(2);
     }
@@ -458,6 +465,32 @@ class ExecutionAccessTest {
     private void makeScheduleDue(UUID workflow) {
         jdbc.sql("UPDATE workflow_schedules SET next_run_at = now() - interval '1 second' WHERE workflow_id = :id")
                 .param("id", workflow).update();
+    }
+
+    @Test
+    void dashboardCountsRunsAndShowsAuditHistoryOnlyForTheirOwner() throws Exception {
+        var owner = authenticated("Dashboard Owner");
+        var other = authenticated("Other Dashboard Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Run Metrics"), 201);
+        String resource = "/api/workflows/" + created.path("id").asText();
+        UUID source = UUID.randomUUID();
+        saveActivateAndRun(owner, resource, 0, Map.of("nodes", List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24)),
+                "edges", List.of()), "SUCCEEDED");
+        saveActivateAndRun(owner, resource, 1, Map.of("nodes", List.of(apiStep(source, "Fetch Missing Post", MISSING_POST, 24, 24)),
+                "edges", List.of()), "FAILED");
+        var dashboard = owner.json("GET", "/api/executions/dashboard", null, 200);
+        var metrics = dashboard.path("metrics");
+        assertThat(metrics.path("total").asLong()).isEqualTo(2);
+        assertThat(metrics.path("succeeded").asLong()).isEqualTo(1);
+        assertThat(metrics.path("failed").asLong()).isEqualTo(1);
+        assertThat(metrics.path("averageDurationMs").isIntegralNumber()).isTrue();
+        var latest = dashboard.path("recentActivity").get(0);
+        assertThat(latest.path("action").asText()).isEqualTo("ACTIVATED");
+        assertThat(latest.path("version").asInt()).isEqualTo(2);
+        assertThat(latest.path("actorName").asText()).isEqualTo("Dashboard Owner");
+        var isolated = other.json("GET", "/api/executions/dashboard", null, 200);
+        assertThat(isolated.path("metrics").path("total").asLong()).isZero();
+        assertThat(isolated.path("recentActivity").size()).isZero();
     }
 
     private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {

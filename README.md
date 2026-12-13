@@ -71,6 +71,10 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 - **Condition** compares a field such as `/authorId` with a number, text, or Boolean value. Numbers also support greater-than and less-than comparisons. A valid result takes the matching **True** or **False** path. Missing fields and values of the wrong type fail the step. Run Details shows the saved result or error.
 - To join both paths, connect them to the same step. It runs once after the selected predecessors meet their required outcomes. If the shared step needs source output, connect an earlier step whose output is available on both routes.
 
+## Dashboard
+
+The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
+
 ## Verify
 
 - In `frontend`, run `npm.cmd run build` to type-check and build the production UI.

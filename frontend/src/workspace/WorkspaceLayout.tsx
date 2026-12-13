@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowRight, ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search, Settings } from 'lucide-react'
+import { ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search, Settings } from 'lucide-react'
 import { Link, Navigate, NavLink, Outlet, useLocation, useOutletContext, useSearchParams } from 'react-router-dom'
 import { AuthError, type Account, authApi } from '../auth/api'
 import { Wordmark } from '../auth/AuthLayout'
@@ -146,14 +146,4 @@ function ProfileMenu({ account, endSession }: WorkspaceContext) {
       {error && <p className="workspace-error" role="alert">{error}</p>}
     </div>}
   </div>
-}
-
-export function DashboardHome() {
-  const { account } = useWorkspace()
-  return <section className="workspace-hero workspace-dashboard-hero">
-    <div className="workspace-hero-copy">
-      <h2>Welcome, {account.fullName}</h2>
-      <Link className="workspace-button workspace-primary" to="/workflows">Open My Workflows <ArrowRight size={19} /></Link>
-    </div>
-  </section>
 }

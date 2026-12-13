@@ -109,9 +109,6 @@
 .workspace-hero-copy p { color: #574174; margin: 10px 0 0; font-size: clamp(15px, 1.5vw, 19px); line-height: 1.5; }
 .workspace-hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 11px; margin-top: 23px; }
 .workspace-hero-art { position: absolute; z-index: 0; right: 1.7%; bottom: -7%; width: 45%; height: 115%; object-fit: contain; object-position: bottom; pointer-events: none; }
-.workspace-dashboard-hero { min-height: 220px; }
-.workspace-dashboard-hero .workspace-hero-copy { width: 100%; }
-.workspace-dashboard-hero .workspace-button { margin-top: 20px; }
 
 .workspace-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 17px; min-height: 42px; border: 1px solid transparent; border-radius: 12px; white-space: nowrap; font-weight: 680; font-size: 14px; }
 .workspace-button:hover { text-decoration: none; }
