@@ -16,13 +16,13 @@ services:
       timeout: 3s
       retries: 10
 
-  core:
+  core: &flowforge-backend
     build: ./backend
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
-    environment:
+    environment: &flowforge-backend-env
       FLOWFORGE_BIND_ADDRESS: 0.0.0.0
       FLOWFORGE_DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-flowforge}
       POSTGRES_USER: ${POSTGRES_USER:-flowforge}
@@ -45,6 +45,35 @@ services:
       FLOWFORGE_OLLAMA_ORIGIN: http://ollama:11434
       FLOWFORGE_HTTP_ALLOWED_HOSTS: ${FLOWFORGE_HTTP_ALLOWED_HOSTS:-jsonplaceholder.typicode.com}
       FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY: ${FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY:-}
+      FLOWFORGE_WORKFLOW_JOBS_ENABLED: ${FLOWFORGE_WORKFLOW_JOBS_ENABLED:-true}
+      FLOWFORGE_WORKFLOW_RABBIT_ENABLED: ${FLOWFORGE_WORKFLOW_RABBIT_ENABLED:-false}
+      FLOWFORGE_WORKFLOW_RUN_POLL_MS: ${FLOWFORGE_WORKFLOW_RUN_POLL_MS:-1000}
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-flowforge}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-local-rabbit-only-change-me}
+
+  worker:
+    <<: *flowforge-backend
+    profiles: [worker]
+    environment:
+      <<: *flowforge-backend-env
+      FLOWFORGE_WORKFLOW_JOBS_ENABLED: 'true'
+
+  rabbitmq:
+    image: rabbitmq:4.3-alpine
+    profiles: [worker]
+    hostname: flowforge-rabbit
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-flowforge}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-local-rabbit-only-change-me}
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   ollama:
     image: ollama/ollama:0.40.22
@@ -73,3 +102,4 @@ volumes:
   caddy-data:
   caddy-config:
   ollama-models:
+  rabbit-data:

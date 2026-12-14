@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.UUID;
 
 import org.springframework.http.HttpStatus;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,10 +25,12 @@ class ExecutionStore {
     private static final String OWNED = "id = :run AND status = 'RUNNING' AND lease_token = :token AND lease_until > :now";
     private final JdbcClient jdbc;
     private final JsonMapper json;
+    private final ApplicationEventPublisher events;
 
-    ExecutionStore(JdbcClient jdbc, JsonMapper json) {
+    ExecutionStore(JdbcClient jdbc, JsonMapper json, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.json = json;
+        this.events = events;
     }
 
     @Transactional
@@ -63,7 +66,7 @@ class ExecutionStore {
 
     private UUID enqueue(UUID workflow, int version, Instant due, Instant now, boolean skip) {
         UUID id = UUID.randomUUID();
-        jdbc.sql("""
+        int inserted = jdbc.sql("""
                 INSERT INTO workflow_runs (id, workflow_id, version, invocation, scheduled_at, status, created_at, finished_at, detail)
                 VALUES (:id, :workflow, :version, :invocation, :scheduled, :status, :now, :finished, :detail)
                 ON CONFLICT (workflow_id, scheduled_at) DO NOTHING
@@ -71,6 +74,7 @@ class ExecutionStore {
                 .param("invocation", due == null ? "MANUAL" : "SCHEDULED").param("scheduled", timestamp(due))
                 .param("status", skip ? "SKIPPED" : "QUEUED").param("now", timestamp(now)).param("finished", skip ? timestamp(now) : null)
                 .param("detail", skip ? "A previous run was still in progress." : null).update();
+        if (inserted != 0 && !skip) events.publishEvent(new RunReady());
         return id;
     }
 
@@ -298,6 +302,7 @@ class ExecutionStore {
         jdbc.sql("""
                 UPDATE workflow_runs SET status = 'QUEUED', finished_at = NULL, detail = NULL, cancel_requested = false WHERE id = :run
                 """).param("run", run).update();
+        events.publishEvent(new RunReady());
     }
 
     WorkflowDefinition definition(String document) {
@@ -324,6 +329,7 @@ class ExecutionStore {
     static final class LeaseLost extends RuntimeException {}
 
     record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition) {}
+    record RunReady() {}
     record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail, Instant retryAt) {}
     private record Claim(Job job, boolean interrupted) {}
     private record Active(Integer version) {}

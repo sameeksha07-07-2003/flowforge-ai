@@ -128,4 +128,13 @@ The model is kept in a Docker volume, and the Ollama API is available only on th
 
 Within a run, up to three ready read-only API calls, Data Process steps, or Conditions can execute at the same time. A step with multiple incoming connections waits for the upstream steps to finish and then checks their required outcomes. AI calls, email, and API writes execute individually. Run Details show a separate attempt history for each step, including any retries.
 
+For a separate workflow worker, set `FLOWFORGE_WORKFLOW_JOBS_ENABLED=false` on the web backend by adding it to `.env.deploy`. Set `FLOWFORGE_WORKFLOW_RABBIT_ENABLED=true`, `FLOWFORGE_WORKFLOW_RUN_POLL_MS=5000`, and choose a new `RABBITMQ_PASSWORD`. Start the `worker` profile. Add `--profile ollama` to these commands if you use Ollama.
+
+```sh
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile worker up -d --build
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile worker ps
+```
+
+The worker processes runs and checks schedules. RabbitMQ wakes the worker when a run is queued. PostgreSQL holds the run, step results, retry times, and worker lease. If RabbitMQ is unavailable, the worker checks PostgreSQL at the configured interval, so pending runs can still start. Add `--scale worker=2` to the start command to run two worker containers. Each worker claims a different run, and the application keeps one active run per workflow.
+
 For a public Linux host with Docker Compose, point your domain at the server and allow inbound TCP ports 80 and 443. In `.env.deploy`, set `FLOWFORGE_SITE_ADDRESS` to the domain, `FLOWFORGE_PUBLIC_ORIGIN` to its HTTPS URL, and `FLOWFORGE_SECURE_COOKIES=true`. Set `FLOWFORGE_DEPLOY_BIND=0.0.0.0`, `FLOWFORGE_DEPLOY_HTTP_PORT=80`, and `FLOWFORGE_DEPLOY_HTTPS_PORT=443`. Use a new database password and set the published policy URLs and version. Run the same Compose start command from the tested checkout. If you enable Google sign-in, register the matching hosted callback URI from the authentication section. Caddy serves the frontend and HTTPS, and PostgreSQL stays on the Docker network.

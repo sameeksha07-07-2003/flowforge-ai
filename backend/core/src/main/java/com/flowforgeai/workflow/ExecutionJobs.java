@@ -12,6 +12,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 import com.flowforgeai.workflow.ExecutionStore.Job;
@@ -35,6 +36,7 @@ class ExecutionJobs {
     private final WorkflowDataActivities data;
     private final WorkflowConnections connections;
     private final long retrySeconds;
+    private final ReentrantLock runSlot = new ReentrantLock();
     private volatile LeaseRenewal activeLease;
 
     ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowDataActivities data,
@@ -51,8 +53,15 @@ class ExecutionJobs {
     @Scheduled(fixedDelayString = "${flowforge.workflow.poll-ms:1000}")
     void schedules() { store.enqueueDue(Instant.now()); }
 
-    @Scheduled(fixedDelayString = "${flowforge.workflow.poll-ms:1000}")
-    void runs() { store.claim(Instant.now()).ifPresent(this::execute); }
+    @Scheduled(fixedDelayString = "${flowforge.workflow.run-poll-ms:${flowforge.workflow.poll-ms:1000}}")
+    void runs() {
+        if (!runSlot.tryLock()) return;
+        try {
+            store.claim(Instant.now()).ifPresent(this::execute);
+        } finally {
+            runSlot.unlock();
+        }
+    }
 
     @Scheduled(fixedDelay = 5_000)
     void renewActiveLease() {

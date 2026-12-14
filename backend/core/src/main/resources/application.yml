@@ -19,6 +19,12 @@ spring:
   session:
     jdbc:
       initialize-schema: never
+  rabbitmq:
+    connection-timeout: 2s
+    listener:
+      simple:
+        prefetch: 1
+        default-requeue-rejected: false
   task:
     scheduling:
       pool:
@@ -28,6 +34,8 @@ spring:
       enabled: true
 flowforge:
   workflow:
+    jobs-enabled: ${FLOWFORGE_WORKFLOW_JOBS_ENABLED:true}
+    rabbit-enabled: ${FLOWFORGE_WORKFLOW_RABBIT_ENABLED:false}
     allowed-http-hosts: ${FLOWFORGE_HTTP_ALLOWED_HOSTS:jsonplaceholder.typicode.com}
     connections-key: ${FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY:}
     ai-summary-provider: ${FLOWFORGE_AI_SUMMARY_PROVIDER:openai}
