@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: flowforge-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: FLOWFORGE_BIND_ADDRESS
+        value: 0.0.0.0
+      - key: FLOWFORGE_PORT
+        value: '10000'
+      - key: SERVER_FORWARD_HEADERS_STRATEGY
+        value: framework
+      - key: FLOWFORGE_WORKFLOW_POLL_MS
+        value: '10000'
+      - key: FLOWFORGE_DB_URL
+        sync: false
+      - key: POSTGRES_USER
+        sync: false
+      - key: POSTGRES_PASSWORD
+        sync: false
+      - key: FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY
+        generateValue: true
+      - key: FLOWFORGE_PUBLIC_ORIGIN
+        sync: false
+      - key: FLOWFORGE_SECURE_COOKIES
+        value: 'true'
+      - key: FLOWFORGE_POLICY_VERSION
+        value: demo-v1
+      - key: FLOWFORGE_TERMS_URL
+        sync: false
+      - key: FLOWFORGE_PRIVACY_URL
+        sync: false
