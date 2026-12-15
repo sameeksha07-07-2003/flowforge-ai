@@ -30,6 +30,18 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      rabbitmq:
+        image: rabbitmq:4.3-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: flowforge_ci
+          RABBITMQ_DEFAULT_PASS: ci-test-only
+        ports:
+          - 5672/tcp
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
 
     steps:
       - name: Check out the repository
@@ -48,6 +60,7 @@ jobs:
           FLOWFORGE_TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/flowforge_ci
           FLOWFORGE_TEST_DB_USER: flowforge_ci
           FLOWFORGE_TEST_DB_PASSWORD: ci-test-only
+          FLOWFORGE_TEST_RABBIT_PORT: ${{ job.services.rabbitmq.ports['5672'] }}
         run: ./mvnw --batch-mode --no-transfer-progress verify
 
       - name: Verify the database-backed tests ran
@@ -57,7 +70,8 @@ jobs:
           from pathlib import Path
           from xml.etree import ElementTree
 
-          for suite in ("com.flowforgeai.auth.AccountAccessTest", "com.flowforgeai.workflow.ExecutionAccessTest"):
+          for suite in ("com.flowforgeai.auth.AccountAccessTest", "com.flowforgeai.workflow.ExecutionAccessTest",
+                        "com.flowforgeai.workflow.RabbitWorkflowTest"):
               report = Path(f"TEST-{suite}.xml")
               if not report.is_file():
                   raise SystemExit(f"Missing test report for {suite}")
@@ -82,6 +96,40 @@ jobs:
       - name: Type-check and build the frontend
         working-directory: frontend
         run: npm run build
+
+      - name: Smoke-test the Docker deployment
+        run: |
+          docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml up -d --build
+          curl --fail --silent --show-error --retry 25 --retry-delay 2 --retry-all-errors --retry-max-time 60 --max-time 5 \
+            http://127.0.0.1:8088/api/health | grep -F '"UP"'
+          curl --fail --silent --show-error http://127.0.0.1:8088/dashboard | grep -F 'id="root"'
+
+      - name: Check the optional worker and Ollama deployment profiles
+        run: docker compose --env-file deploy.env.example -f compose.deploy.yaml --profile worker --profile ollama config --quiet
+
+      - name: Start a separate Docker worker and check its RabbitMQ consumer
+        env:
+          FLOWFORGE_WORKFLOW_JOBS_ENABLED: 'false'
+          FLOWFORGE_WORKFLOW_RABBIT_ENABLED: 'true'
+          RABBITMQ_PASSWORD: ci-docker-rabbit-only
+        run: |
+          compose=(docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker)
+          "${compose[@]}" up -d --build
+          for attempt in {1..20}; do
+            if "${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -F 'flowforge.workflow.ready'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Show deployment logs on failure
+        if: failure()
+        run: docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker logs --tail=60
+
+      - name: Stop the disposable Docker deployment
+        if: always()
+        run: docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker down --volumes
 
       - name: Assemble the release bundle
         if: startsWith(github.ref, 'refs/tags/v')

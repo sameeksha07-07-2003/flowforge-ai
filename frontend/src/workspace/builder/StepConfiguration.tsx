@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Settings2, X } from 'lucide-react'
 import type { ApiIssue } from '../../auth/api'
 import { activityLabels, type Definition, type Edge, type Outcome, type Step, type StepConfig, outcomeLabel, outcomes, stepName, stepOutcomes } from './builderApi'
 import { activityIcons } from './activityIcons'
 import { ConditionFields, MappingFields } from './DataStepFields'
+import { type SavedConnection, connectionsApi } from '../connections/connectionsApi'
 
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']
 
@@ -19,6 +20,17 @@ type Props = {
 
 export function StepConfiguration({ step, definition, issues, disabled, onUpdate, onConnect, onDisconnect }: Props) {
   const [outcome, setOutcome] = useState<Outcome>('SUCCESS')
+  const [connections, setConnections] = useState<SavedConnection[]>([])
+  const [connectionsError, setConnectionsError] = useState(false)
+  const connectionKind = step?.type === 'API_CALL' ? 'API' : step?.type === 'SEND_EMAIL' ? 'RESEND' : null
+  useEffect(() => {
+    if (!connectionKind) return
+    const abort = new AbortController()
+    connectionsApi.list(abort.signal).then(result => {
+      if (!abort.signal.aborted) setConnections(result.items.filter(connection => connection.kind === connectionKind))
+    }).catch(() => { if (!abort.signal.aborted) setConnectionsError(true) })
+    return () => abort.abort()
+  }, [connectionKind])
   const dependencies = step ? definition.edges.filter(edge => edge.to === step.id) : []
   const predecessors = definition.nodes.filter(node => node.id !== step?.id)
   const availableOutcomes = outcomes.filter(value => predecessors.some(node => stepOutcomes(node.type).includes(value)))
@@ -57,6 +69,17 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
           {sourceNodes.map(node => <option key={node.id} value={node.id}>{stepName(node)}</option>)}
         </select>
         {!sourceNodes.length && <small className="builder-setting-hint" id="builder-source-hint">Connect a Success, True, or False arrow to use that step’s output.</small>}
+      </>}
+      {connectionKind && <>
+        <label htmlFor="builder-connection">Saved connection (optional)</label>
+        <select id="builder-connection" value={step.config.connectionId ?? ''} aria-invalid={!!issue('connectionId')}
+          onChange={event => onUpdate({ ...step.config, connectionId: event.target.value || null })}>
+          <option value="">{connectionKind === 'API' ? 'No saved credentials' : 'Use server settings'}</option>
+          {step.config.connectionId && !connections.some(item => item.id === step.config.connectionId) &&
+            <option value={step.config.connectionId}>Saved connection unavailable</option>}
+          {connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name} · {connection.scope}</option>)}
+        </select>
+        {connectionsError && <small className="builder-setting-hint">Could not load saved connections.</small>}
       </>}
       {step.type === 'DATA_PROCESS' && <MappingFields mappings={step.config.mappings ?? []} issue={issue}
         onChange={mappings => onUpdate({ ...step.config, mappings })} />}

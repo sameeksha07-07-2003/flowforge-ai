@@ -40,7 +40,7 @@ record WorkflowDefinition(
     record ActivityConfig(@Size(max = 120) String name, @Size(max = 8) String method, @Size(max = 2048) String url,
                           UUID sourceStepId, @Size(max = 1200) String instructions, @Size(max = 254) String recipient,
                           @Size(max = 200) String subject, @Size(max = 4000) String message, Boolean includeFailureDetails,
-                          @Size(max = 20) List<@NotNull @Valid FieldMapping> mappings, @Valid ConditionRule rule) {
+                          @Size(max = 20) List<@NotNull @Valid FieldMapping> mappings, @Valid ConditionRule rule, UUID connectionId) {
         ActivityConfig {
             name = clean(name);
             method = clean(method);
@@ -114,6 +114,9 @@ record WorkflowDefinition(
             }
             if (node.config().hasNullCharacter()) {
                 issues.add(new Issue(node.id(), "config", "Remove the invalid character from the step configuration."));
+            }
+            if (node.config().connectionId() != null && WorkflowConnections.Kind.forActivity(node.type()) == null) {
+                issues.add(new Issue(node.id(), "connectionId", "This activity does not use a saved connection."));
             }
         }
         var seen = new HashSet<Edge>();

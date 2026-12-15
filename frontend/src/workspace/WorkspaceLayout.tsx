@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowRight, ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search, Settings } from 'lucide-react'
+import { ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search, Settings } from 'lucide-react'
 import { Link, Navigate, NavLink, Outlet, useLocation, useOutletContext, useSearchParams } from 'react-router-dom'
 import { AuthError, type Account, authApi } from '../auth/api'
 import { Wordmark } from '../auth/AuthLayout'
@@ -20,6 +20,7 @@ export function WorkspaceLayout() {
   const builder = /^\/workflows\/[^/]+\/builder\/?$/.test(pathname)
   const executionDetails = /^\/executions\/[^/]+\/?$/.test(pathname)
   const executions = pathname.replace(/\/+$/, '') === '/executions'
+  const connections = pathname.replace(/\/+$/, '') === '/connections'
 
   useEffect(() => {
     let current = true
@@ -47,13 +48,14 @@ export function WorkspaceLayout() {
         <NavLink to="/dashboard"><House />Dashboard</NavLink>
         <NavLink to="/workflows"><Network />My Workflows</NavLink>
         <NavLink to="/executions"><CirclePlay />Executions</NavLink>
-        <span aria-disabled="true" title="Coming soon"><Plug />Connections</span>
+        <NavLink to="/connections"><Plug />Connections</NavLink>
         <span aria-disabled="true" title="Coming soon"><Settings />Settings</span>
       </nav>
     </aside>
     <div className="workspace-main">
       <header className="workspace-header" data-builder={builder}>
-        <h1>{builder ? 'Visual Workflow Builder' : workflows ? 'My Workflows' : executionDetails ? 'Run Details' : executions ? 'Execution History' : 'Dashboard'}</h1>
+        <h1>{builder ? 'Visual Workflow Builder' : workflows ? 'My Workflows' : executionDetails ? 'Run Details'
+          : executions ? 'Execution History' : connections ? 'Connections' : 'Dashboard'}</h1>
         {workflows && <WorkspaceSearch />}
         <ProfileMenu account={account} endSession={endSession} />
       </header>
@@ -146,14 +148,4 @@ function ProfileMenu({ account, endSession }: WorkspaceContext) {
       {error && <p className="workspace-error" role="alert">{error}</p>}
     </div>}
   </div>
-}
-
-export function DashboardHome() {
-  const { account } = useWorkspace()
-  return <section className="workspace-hero workspace-dashboard-hero">
-    <div className="workspace-hero-copy">
-      <h2>Welcome, {account.fullName}</h2>
-      <Link className="workspace-button workspace-primary" to="/workflows">Open My Workflows <ArrowRight size={19} /></Link>
-    </div>
-  </section>
 }

@@ -74,7 +74,9 @@
 .builder-trigger-fields .builder-trigger-wide { grid-column: 1 / -1; }
 .builder-trigger-fields :is(select, input) { width: 100%; min-width: 0; min-height: 36px; padding: 5px 8px; border: 1px solid #dfd1f3; border-radius: 7px; background: white; color: var(--workspace-ink); font-size: 13px; }
 .builder-trigger-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 7px; }
-.builder-trigger-next { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; color: var(--workspace-muted); font-size: 12px; }
+.builder-trigger-next { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; margin: 0; color: var(--workspace-muted); font-size: 12px; }
+.builder-schedule-control { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.builder-schedule-control .workspace-button { min-height: 28px; padding: 3px 8px; font-size: inherit; }
 .builder-palette, .builder-settings { display: flex; flex-direction: column; height: var(--builder-pane-height); }
 .builder-palette-body { display: grid; align-content: start; gap: 9px; overflow: auto; padding: 10px; }
 .builder-palette-search { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 0 8px; border: 1px solid #e3d3f7; border-radius: 8px; background: #f8f1ff; color: #6138b7; }

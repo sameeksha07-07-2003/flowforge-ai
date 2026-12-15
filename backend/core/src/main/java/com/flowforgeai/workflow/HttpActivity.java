@@ -2,7 +2,9 @@ package com.flowforgeai.workflow;
 
 /** Executes a configured HTTP step. Results are recorded against the approved version's step. */
 interface HttpActivity {
-    Result execute(WorkflowDefinition.ApiCall call);
+    Result execute(WorkflowDefinition.ApiCall call, String bearer);
+
+    default Result execute(WorkflowDefinition.ApiCall call) { return execute(call, null); }
 
     static boolean replayable(String method) {
         return "GET".equals(method) || "HEAD".equals(method);

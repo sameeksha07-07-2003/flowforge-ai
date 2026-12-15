@@ -47,6 +47,11 @@ class ExecutionController {
         return queries.details(WorkflowController.owner(authentication), id);
     }
 
+    @GetMapping("/dashboard")
+    ExecutionQueries.Dashboard dashboard(Authentication authentication) {
+        return queries.dashboard(WorkflowController.owner(authentication), Instant.now().minus(7, ChronoUnit.DAYS));
+    }
+
     @PostMapping("/{id}/cancel")
     ResponseEntity<Void> cancel(Authentication authentication, @PathVariable UUID id) {
         store.cancel(WorkflowController.owner(authentication), id, Instant.now());

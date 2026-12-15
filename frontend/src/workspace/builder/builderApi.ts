@@ -13,7 +13,7 @@ export type ConditionRule = { path: string; operator: keyof typeof comparisonLab
 export type StepConfig = {
   name: string; method: string; url: string; sourceStepId?: string | null; instructions?: string;
   recipient?: string; subject?: string; message?: string; includeFailureDetails?: boolean;
-  mappings?: FieldMapping[]; rule?: ConditionRule | null;
+  mappings?: FieldMapping[]; rule?: ConditionRule | null; connectionId?: string | null;
 }
 export type Step = { id: string; type: ActivityType; x: number; y: number; config: StepConfig }
 export const outcomes = ['SUCCESS', 'FAILURE', 'TRUE', 'FALSE'] as const
@@ -51,6 +51,7 @@ export type BuilderState = {
   activeRevision: number | null
   nextRunAt: string | null
   activeTimeZone: string | null
+  schedulePaused: boolean
   definition: Definition
 }
 
@@ -68,6 +69,7 @@ export function builderApi(id: string) {
     save: (revision: number, definition: Definition) => apiMutation<BuilderState>(`${path}/draft`, 'PUT', { revision, definition }),
     validate: (definition: Definition) => apiMutation<{ valid: boolean; issues: ApiIssue[]; nextRunAt: string | null }>(`${path}/validate`, 'POST', definition),
     activate: (revision: number) => apiMutation<BuilderState>(`${path}/activate`, 'POST', { revision }),
+    setSchedulePaused: (paused: boolean) => apiMutation<BuilderState>(`${path}/schedule`, 'PUT', { paused }),
     run: () => apiMutation<{ runId: string }>(`${path}/run`, 'POST'),
   }
 }

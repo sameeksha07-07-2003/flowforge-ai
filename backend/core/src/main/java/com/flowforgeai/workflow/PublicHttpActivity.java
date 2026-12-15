@@ -37,12 +37,17 @@ class PublicHttpActivity implements HttpActivity {
                 .map(host -> host.toLowerCase(Locale.ROOT)).collect(Collectors.toUnmodifiableSet());
     }
 
+    boolean approved(URI url) {
+        String host = url.getHost();
+        return host != null && "https".equalsIgnoreCase(url.getScheme()) && hosts.contains(host.toLowerCase(Locale.ROOT))
+                && url.getRawUserInfo() == null && (url.getPort() == -1 || url.getPort() == 443);
+    }
+
     @Override
-    public Result execute(WorkflowDefinition.ApiCall call) {
+    public Result execute(WorkflowDefinition.ApiCall call, String bearer) {
         URI url = URI.create(call.url());
         String host = url.getHost();
-        if (host == null || !"https".equalsIgnoreCase(url.getScheme()) || !hosts.contains(host.toLowerCase(Locale.ROOT))
-                || url.getRawUserInfo() != null || (url.getPort() != -1 && url.getPort() != 443)) {
+        if (!approved(url)) {
             return new Result(null, null, "This URL requires HTTPS and a host configured for workflow execution.", false);
         }
         try {
@@ -55,8 +60,9 @@ class PublicHttpActivity implements HttpActivity {
 
         var request = HttpRequest.newBuilder(url).timeout(Duration.ofSeconds(12))
                 .header("Accept", "application/json, text/plain;q=0.9, */*;q=0.5")
-                .method(call.method(), HttpRequest.BodyPublishers.noBody()).build();
-        var pending = client.sendAsync(request, ignored -> new Preview());
+                .method(call.method(), HttpRequest.BodyPublishers.noBody());
+        if (bearer != null) request.header("Authorization", "Bearer " + bearer);
+        var pending = client.sendAsync(request.build(), ignored -> new Preview());
         try {
             var response = pending.get(12, TimeUnit.SECONDS);
             int status = response.statusCode();

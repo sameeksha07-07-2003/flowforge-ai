@@ -30,10 +30,27 @@ class ExecutionQueries {
             """;
     private final JdbcClient jdbc;
     private final ExecutionStore store;
+    private final WorkflowAudit audit;
 
-    ExecutionQueries(JdbcClient jdbc, ExecutionStore store) {
+    ExecutionQueries(JdbcClient jdbc, ExecutionStore store, WorkflowAudit audit) {
         this.jdbc = jdbc;
         this.store = store;
+        this.audit = audit;
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Dashboard dashboard(UUID owner, Instant since) {
+        var metrics = jdbc.sql("""
+                SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE r.status = 'SUCCEEDED') AS succeeded,
+                       COUNT(*) FILTER (WHERE r.status = 'FAILED') AS failed,
+                       COUNT(*) FILTER (WHERE r.status = 'NEEDS_REVIEW') AS needs_review,
+                       CAST(AVG(EXTRACT(EPOCH FROM (r.finished_at - r.started_at)) * 1000)
+                            FILTER (WHERE r.status IN ('SUCCEEDED', 'FAILED', 'NEEDS_REVIEW')) AS bigint) AS average_ms
+                """ + FROM + " WHERE w.owner_id = :owner AND r.created_at >= :since")
+                .param("owner", owner).param("since", timestamp(since)).query((rs, row) -> new DashboardMetrics(
+                rs.getLong("total"), rs.getLong("succeeded"), rs.getLong("failed"), rs.getLong("needs_review"),
+                rs.getObject("average_ms", Long.class))).single();
+        return new Dashboard(metrics, audit.recent(owner));
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -99,6 +116,8 @@ class ExecutionQueries {
                Instant scheduledAt, Instant startedAt, Instant finishedAt, String detail, boolean cancelRequested) {}
     record Counts(long total, long succeeded, long failed, long queued, long running, long waitingRetry, long canceled, long skipped) {}
     record History(List<Run> items, int page, int size, long total, Counts counts) {}
+    record DashboardMetrics(long total, long succeeded, long failed, long needsReview, Long averageDurationMs) {}
+    record Dashboard(DashboardMetrics metrics, List<WorkflowAudit.Event> recentActivity) {}
     record Activity(UUID stepId, StepStatus status, int attemptCount, int retryCount, Instant startedAt, Instant finishedAt,
                     Instant nextRetryAt, Integer responseStatus, String outputPreview, String detail) {}
     record Attempt(UUID stepId, int attempt, Instant startedAt, Instant finishedAt, Integer responseStatus, String detail) {}

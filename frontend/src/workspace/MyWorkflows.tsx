@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, ChevronLeft, ChevronRight, CirclePause, Layers3, Network, Pencil, Play, Plus, Sparkles, Trash2 } from 'lucide-react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import hero from '../assets/workspace-hero.png'
 import { AuthError } from '../auth/api'
 import { useWorkspace } from './WorkspaceLayout'
 import { WorkflowDialog, type WorkflowAction } from './WorkflowDialog'
+import { AiWorkflowDialog } from './AiWorkflowDialog'
 import { workflowApi, type WorkflowPage, type WorkflowStats, type WorkflowStatus } from './workflowApi'
 
 const labels = { DRAFT: 'Draft', ACTIVE: 'Active', INACTIVE: 'Inactive' }
@@ -22,12 +23,14 @@ type Results = { key: string; data?: WorkflowPage; error?: string }
 
 export function MyWorkflows() {
   const { account, endSession } = useWorkspace()
+  const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const [results, setResults] = useState<Results>()
   const [stats, setStats] = useState<WorkflowStats>()
   const [statsError, setStatsError] = useState('')
   const [refresh, setRefresh] = useState(0)
   const [action, setAction] = useState<WorkflowAction>()
+  const [showAi, setShowAi] = useState(false)
   const [notice, setNotice] = useState('')
   const query = (params.get('q') ?? '').slice(0, 120).trim()
   const status = statuses.find(value => value === params.get('status')) ?? ''
@@ -105,8 +108,8 @@ export function MyWorkflows() {
           <button className="workspace-button workspace-primary" type="button" onClick={() => setAction({ kind: 'create' })}>
             <Plus size={22} />Create Workflow
           </button>
-          <button className="workspace-button workspace-secondary workspace-unavailable" type="button" disabled>
-            <Sparkles size={18} />Create with AI <small>Coming soon</small>
+          <button className="workspace-button workspace-secondary" type="button" onClick={() => setShowAi(true)}>
+            <Sparkles size={18} />Create with AI
           </button>
         </div>
       </div>
@@ -173,5 +176,7 @@ export function MyWorkflows() {
     </section>
     {action && <WorkflowDialog action={action} onClose={() => setAction(undefined)} onChanged={changed} onUnauthorized={endSession}
       onReload={() => { setAction(undefined); retry() }} />}
+    {showAi && <AiWorkflowDialog onClose={() => setShowAi(false)} onUnauthorized={endSession}
+      onCreated={id => navigate(`/workflows/${encodeURIComponent(id)}/builder`)} />}
   </>
 }

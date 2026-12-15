@@ -10,12 +10,18 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -31,17 +37,22 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.http.client.MockClientHttpResponse;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "flowforge.auth.secure-cookies=false", "flowforge.auth.policy-version=test-version",
         "flowforge.workflow.poll-ms=100", "flowforge.workflow.retry-delay-seconds=1",
+        "flowforge.workflow.allowed-http-hosts=example.com,jsonplaceholder.typicode.com",
+        "flowforge.workflow.connections-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "flowforge.workflow.ai-summary-provider=openai",
         "flowforge.workflow.openai-key=test-openai", "flowforge.workflow.openai-model=test-summary-model",
         "flowforge.workflow.resend-key=", "flowforge.workflow.resend-fallback-key=test-resend",
@@ -53,8 +64,19 @@ class ExecutionAccessTest {
     private static final String FIRST_POST = "https://jsonplaceholder.typicode.com/posts/1";
     private static final String MISSING_POST = "https://jsonplaceholder.typicode.com/posts/999999";
     private static final String POST_JSON = "{\"id\":1,\"title\":\"First post\",\"body\":\"Sample post text\"}";
+    private static final String AUTHENTICATED_API = "https://example.com/authenticated";
+    private static final String API_KEY = "test-saved-api-key";
+    private static final String ROTATED_KEY = "test-rotated-api-key";
+    private static final String EMAIL_KEY = "test-saved-email-key";
+    private static final String GENERATED_PLAN = """
+            {"name":"Summarize a post","description":"A generated workflow draft.","nodes":[
+              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1},
+              {"type":"AI_SUMMARY","name":"Summarize","instructions":"Write one sentence.","sourceIndex":0}
+            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"}]}
+            """;
     @LocalServerPort int port;
     @Autowired JdbcClient jdbc;
+    @Autowired ExecutionStore store;
     @Autowired AtomicBoolean providerRecovered;
     @Autowired BlockingQueue<ProviderRequest> providerRequests;
 
@@ -63,6 +85,11 @@ class ExecutionAccessTest {
         registry.add("spring.datasource.url", () -> System.getenv("FLOWFORGE_TEST_DB_URL"));
         registry.add("spring.datasource.username", () -> System.getenv("FLOWFORGE_TEST_DB_USER"));
         registry.add("spring.datasource.password", () -> System.getenv("FLOWFORGE_TEST_DB_PASSWORD"));
+    }
+
+    @Test
+    void deploymentHealthIsReachableWithoutSigningIn() throws Exception {
+        assertThat(new Browser().json("GET", "/api/health", null, 200).path("status").asText()).isEqualTo("UP");
     }
 
     @Test
@@ -236,6 +263,169 @@ class ExecutionAccessTest {
     }
 
     @Test
+    void expiredRunContinuesFromSavedOutputWithoutRepeatingTheApiCall() throws Exception {
+        var owner = authenticated("Checkpoint Owner");
+        UUID source = UUID.randomUUID();
+        UUID mapping = UUID.randomUUID();
+        UUID condition = UUID.randomUUID();
+        var mapped = providerStep(mapping, "DATA_PROCESS", Map.of("name", "Keep Post ID", "sourceStepId", source,
+                "mappings", List.of(Map.of("path", "/id", "name", "postId"))));
+        var job = interruptedRun(owner, List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24), mapped,
+                numberRule(condition, mapping, "/postId", "70")), List.of(edge(source, mapping, "SUCCESS"),
+                edge(mapping, condition, "SUCCESS")));
+        seedAttempt(job.id(), source, "SUCCEEDED", "{\"id\":71}");
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "SUCCEEDED");
+        assertThat(run.path("run").path("id").asText()).isEqualTo(job.id().toString());
+        assertThat(run.path("run").path("version").asInt()).isEqualTo(1);
+        assertThat(activity(run, source).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(activity(run, mapping).path("outputPreview").asText()).isEqualTo("{\"postId\":71}");
+        assertThat(activity(run, condition).path("outputPreview").asText()).isEqualTo("true");
+    }
+
+    @Test
+    void staleWorkerCannotSaveOverAnotherClaimAndAnInterruptedGetCanRetry() throws Exception {
+        var owner = authenticated("Read Recovery Owner");
+        UUID source = UUID.randomUUID();
+        UUID sibling = UUID.randomUUID();
+        var job = interruptedRun(owner, List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24),
+                apiStep(sibling, "Fetch Again", FIRST_POST, 24, 150)), List.of());
+        seedAttempt(job.id(), source, "RUNNING", null);
+        seedAttempt(job.id(), sibling, "RUNNING", null);
+        jdbc.sql("UPDATE workflow_runs SET lease_token = :token WHERE id = :run")
+                .param("token", UUID.randomUUID()).param("run", job.id()).update();
+        assertThatThrownBy(() -> store.finishStep(job, source, 1, ExecutionStore.StepStatus.SUCCEEDED,
+                new HttpActivity.Result(200, "stale", null, false), Instant.now(), null))
+                .isInstanceOf(ExecutionStore.LeaseLost.class);
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "SUCCEEDED");
+        assertThat(activity(run, source).path("attemptCount").asInt()).isEqualTo(2);
+        assertThat(activity(run, sibling).path("attemptCount").asInt()).isEqualTo(2);
+        assertThat(activity(run, source).path("outputPreview").asText()).isEqualTo(POST_JSON);
+        assertThat(run.path("attempts").get(0).path("detail").asText()).contains("Worker stopped");
+    }
+
+    @Test
+    void independentReadsOverlapAndTheirJoinWaitsForARetry() throws Exception {
+        var owner = authenticated("Parallel Workflow Owner");
+        UUID left = UUID.randomUUID();
+        UUID right = UUID.randomUUID();
+        UUID join = UUID.randomUUID();
+        var mapped = providerStep(join, "DATA_PROCESS", Map.of("name", "Keep Post ID", "sourceStepId", left,
+                "mappings", List.of(Map.of("path", "/id", "name", "postId"))));
+        var job = interruptedRun(owner, List.of(step(left, "Read Left", "/parallel-left", 24, 24),
+                step(right, "Read Right", "/parallel-right", 24, 150), mapped),
+                List.of(edge(left, join, "SUCCESS"), edge(right, join, "SUCCESS")));
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "SUCCEEDED");
+        var leftResult = activity(run, left);
+        var rightResult = activity(run, right);
+        var joinResult = activity(run, join);
+        assertThat(leftResult.path("attemptCount").asInt()).isEqualTo(2);
+        assertThat(rightResult.path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(joinResult.path("outputPreview").asText()).isEqualTo("{\"postId\":1}");
+        assertThat(Instant.parse(joinResult.path("startedAt").asText()))
+                .isAfterOrEqualTo(Instant.parse(leftResult.path("finishedAt").asText()))
+                .isAfterOrEqualTo(Instant.parse(rightResult.path("finishedAt").asText()));
+    }
+
+    @Test
+    void interruptedEmailNeedsReviewWithoutSendingAnotherMessage() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Email Recovery Owner");
+        UUID email = UUID.randomUUID();
+        var job = interruptedRun(owner, List.of(providerStep(email, "SEND_EMAIL", Map.of("name", "Send Alert",
+                "recipient", "manager@example.com", "subject", "Test alert", "message", "Test message"))), List.of());
+        seedAttempt(job.id(), email, "RUNNING", null);
+        expireLease(job.id());
+
+        var run = await(owner, job.id().toString(), "NEEDS_REVIEW");
+        assertThat(activity(run, email).path("status").asText()).isEqualTo("NEEDS_REVIEW");
+        assertThat(activity(run, email).path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(run.path("attempts").get(0).path("finishedAt").isTextual()).isTrue();
+        assertThat(providerRequests).isEmpty();
+    }
+
+    private ExecutionStore.Job interruptedRun(Browser owner, List<?> nodes, List<?> edges) throws Exception {
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Recovery Test"), 201);
+        UUID workflow = UUID.fromString(created.path("id").asText());
+        String resource = "/api/workflows/" + workflow;
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition", Map.of("nodes", nodes, "edges", edges)), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        UUID run = UUID.randomUUID();
+        UUID token = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO workflow_runs (id, workflow_id, version, invocation, status, created_at, started_at, lease_until, lease_token)
+                VALUES (:run, :workflow, 1, 'MANUAL', 'RUNNING', now(), now(), now() + interval '2 minutes', :token)
+                """).param("run", run).param("workflow", workflow).param("token", token).update();
+        return new ExecutionStore.Job(run, token, null, null);
+    }
+
+    private void seedAttempt(UUID run, UUID step, String status, String output) {
+        jdbc.sql("""
+                INSERT INTO workflow_run_steps (run_id, step_id, status, attempt_count, started_at, finished_at, output_preview)
+                VALUES (:run, :step, :status, 1, now(), CASE WHEN :status = 'SUCCEEDED' THEN now() END, :output)
+                """).param("run", run).param("step", step).param("status", status).param("output", output).update();
+        jdbc.sql("""
+                INSERT INTO workflow_step_attempts (run_id, step_id, attempt, started_at, finished_at)
+                SELECT run_id, step_id, 1, started_at, finished_at FROM workflow_run_steps WHERE run_id = :run AND step_id = :step
+                """).param("run", run).param("step", step).update();
+    }
+
+    private void expireLease(UUID run) {
+        jdbc.sql("UPDATE workflow_runs SET lease_until = now() - interval '1 second' WHERE id = :run").param("run", run).update();
+    }
+
+    @Test
+    void approvedConnectionsUseEncryptedOwnerScopedKeysAndProtectRunOutputs() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Connection Owner");
+        var other = authenticated("Other Connection Owner");
+        var api = owner.json("POST", "/api/connections", Map.of("kind", "API", "name", "Data API",
+                "scope", "https://example.com", "key", API_KEY), 201);
+        var resend = owner.json("POST", "/api/connections", Map.of("kind", "RESEND", "name", "Alerts",
+                "scope", "alerts@example.com", "key", EMAIL_KEY), 201);
+        String apiId = api.path("id").asText();
+        String apiPath = "/api/connections/" + apiId;
+        var stored = jdbc.sql("SELECT encrypted_key FROM workflow_connections WHERE id = :id")
+                .param("id", UUID.fromString(apiId)).query(byte[].class).single();
+        assertThat(new String(stored, StandardCharsets.ISO_8859_1)).doesNotContain(API_KEY);
+        assertThat(owner.json("GET", "/api/connections", null, 200).toString()).doesNotContain(API_KEY, EMAIL_KEY);
+        assertThat(other.json("GET", "/api/connections", null, 200).path("items").size()).isZero();
+        assertThat(other.request("DELETE", apiPath, null, null).statusCode()).isEqualTo(404);
+        assertThat(owner.request("POST", apiPath + "/test", Map.of("url", FIRST_POST), null).statusCode()).isEqualTo(400);
+        assertThat(owner.json("POST", apiPath + "/test", Map.of("url", AUTHENTICATED_API), 200).path("succeeded").asBoolean()).isTrue();
+        assertThat(owner.request("PUT", apiPath + "/key", Map.of("key", ROTATED_KEY), null).statusCode()).isEqualTo(204);
+
+        UUID source = UUID.randomUUID();
+        UUID email = UUID.randomUUID();
+        var definition = Map.of("nodes", List.of(Map.of("id", source, "type", "API_CALL", "x", 24, "y", 24,
+                        "config", Map.of("name", "Fetch Protected Data", "method", "GET", "url", AUTHENTICATED_API, "connectionId", apiId)),
+                providerStep(email, "SEND_EMAIL", Map.of("name", "Send Alert", "connectionId", resend.path("id").asText(),
+                        "sourceStepId", source, "recipient", "manager@example.com", "subject", "Alert"))),
+                "edges", List.of(edge(source, email, "SUCCESS")));
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Saved Credentials"), 201);
+        String resource = "/api/workflows/" + created.path("id").asText();
+        var run = saveActivateAndRun(owner, resource, 0, definition, "SUCCEEDED");
+        assertThat(activity(run, source).path("outputPreview").asText()).contains("[redacted]").doesNotContain(ROTATED_KEY);
+        var outgoing = providerRequests.remove();
+        assertThat(outgoing.authorization()).isEqualTo("Bearer " + EMAIL_KEY);
+        assertThat(outgoing.body().path("from").asText()).isEqualTo("alerts@example.com");
+        assertThat(outgoing.body().path("text").asText()).contains("[redacted]").doesNotContain(ROTATED_KEY);
+        assertThat(owner.request("DELETE", apiPath, null, null).statusCode()).isEqualTo(204);
+        String missing = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(activity(await(owner, missing, "FAILED"), source).path("detail").asText()).contains("connection is unavailable");
+
+        var otherWorkflow = other.json("POST", "/api/workflows", Map.of("name", "Another Workflow"), 201);
+        var invalid = other.json("POST", "/api/workflows/" + otherWorkflow.path("id").asText() + "/validate", definition, 200);
+        assertThat(invalid.path("valid").asBoolean()).isFalse();
+        assertThat(invalid.path("issues").toString()).contains("connectionId");
+    }
+
+    @Test
     void manualAndScheduledRunsUseApprovedGraphsAndRouteOutcomes() throws Exception {
         Browser owner = authenticated("Execution Owner");
         Browser other = authenticated("Second Owner");
@@ -325,6 +515,102 @@ class ExecutionAccessTest {
         assertThat(weekly.nextAfter(Instant.parse("2026-12-07T03:30:00Z"))).isEqualTo(Instant.parse("2026-12-14T03:30:00Z"));
     }
 
+    @Test
+    void pauseAndResumeControlsOnlyFutureSchedulesAndPreservesThePauseOnActivation() throws Exception {
+        var owner = authenticated("Schedule Owner");
+        var other = authenticated("Another Schedule Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Schedule Controls"), 201);
+        UUID workflow = UUID.fromString(created.path("id").asText());
+        String resource = "/api/workflows/" + workflow;
+        String schedule = resource + "/schedule";
+        var zone = ZoneId.of("Asia/Kolkata");
+        String time = ZonedDateTime.now(zone).plusHours(2).format(DateTimeFormatter.ofPattern("HH:mm"));
+        var trigger = Map.of("mode", "SCHEDULED", "frequency", "DAILY", "time", time, "timeZone", zone.getId());
+        UUID source = UUID.randomUUID();
+        assertThat(owner.request("PUT", schedule, Map.of("paused", true), null).statusCode()).isEqualTo(409);
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition", Map.of("trigger", trigger,
+                "nodes", List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24)), "edges", List.of())), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        assertThat(other.request("PUT", schedule, Map.of("paused", true), null).statusCode()).isEqualTo(404);
+        var paused = owner.json("PUT", schedule, Map.of("paused", true), 200);
+        assertThat(paused.path("schedulePaused").asBoolean()).isTrue();
+        assertThat(paused.path("nextRunAt").isNull()).isTrue();
+        owner.json("PUT", schedule, Map.of("paused", true), 200);
+        makeScheduleDue(workflow);
+        store.enqueueDue(Instant.now());
+        assertThat(jdbc.sql("SELECT count(*) FROM workflow_runs WHERE workflow_id = :id AND invocation = 'SCHEDULED'")
+                .param("id", workflow).query(Long.class).single()).isZero();
+        String manual = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(await(owner, manual, "SUCCEEDED").path("run").path("invocation").asText()).isEqualTo("MANUAL");
+
+        owner.json("PUT", resource + "/draft", Map.of("revision", 1, "definition", Map.of("trigger", trigger,
+                "nodes", List.of(apiStep(source, "Updated Post Fetch", FIRST_POST, 24, 24)), "edges", List.of())), 200);
+        assertThat(owner.json("POST", resource + "/activate", Map.of("revision", 2), 200).path("schedulePaused").asBoolean()).isTrue();
+        var resumed = owner.json("PUT", schedule, Map.of("paused", false), 200);
+        assertThat(resumed.path("schedulePaused").asBoolean()).isFalse();
+        assertThat(Instant.parse(resumed.path("nextRunAt").asText())).isAfter(Instant.now());
+        var audit = owner.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity");
+        assertThat(audit.size()).isEqualTo(4);
+        assertThat(audit.get(0).path("action").asText()).isEqualTo("SCHEDULE_RESUMED");
+        assertThat(audit.get(0).path("version").asInt()).isEqualTo(2);
+        assertThat(audit.get(2).path("action").asText()).isEqualTo("SCHEDULE_PAUSED");
+        assertThat(audit.get(2).path("actorName").asText()).isEqualTo("Schedule Owner");
+        makeScheduleDue(workflow);
+        assertThat(await(owner, awaitScheduledRun(workflow), "SUCCEEDED").path("run").path("version").asInt()).isEqualTo(2);
+    }
+
+    private void makeScheduleDue(UUID workflow) {
+        jdbc.sql("UPDATE workflow_schedules SET next_run_at = now() - interval '1 second' WHERE workflow_id = :id")
+                .param("id", workflow).update();
+    }
+
+    @Test
+    void dashboardCountsRunsAndShowsAuditHistoryOnlyForTheirOwner() throws Exception {
+        var owner = authenticated("Dashboard Owner");
+        var other = authenticated("Other Dashboard Owner");
+        var created = owner.json("POST", "/api/workflows", Map.of("name", "Run Metrics"), 201);
+        String resource = "/api/workflows/" + created.path("id").asText();
+        UUID source = UUID.randomUUID();
+        saveActivateAndRun(owner, resource, 0, Map.of("nodes", List.of(apiStep(source, "Fetch Post", FIRST_POST, 24, 24)),
+                "edges", List.of()), "SUCCEEDED");
+        saveActivateAndRun(owner, resource, 1, Map.of("nodes", List.of(apiStep(source, "Fetch Missing Post", MISSING_POST, 24, 24)),
+                "edges", List.of()), "FAILED");
+        var dashboard = owner.json("GET", "/api/executions/dashboard", null, 200);
+        var metrics = dashboard.path("metrics");
+        assertThat(metrics.path("total").asLong()).isEqualTo(2);
+        assertThat(metrics.path("succeeded").asLong()).isEqualTo(1);
+        assertThat(metrics.path("failed").asLong()).isEqualTo(1);
+        assertThat(metrics.path("averageDurationMs").isIntegralNumber()).isTrue();
+        var latest = dashboard.path("recentActivity").get(0);
+        assertThat(latest.path("action").asText()).isEqualTo("ACTIVATED");
+        assertThat(latest.path("version").asInt()).isEqualTo(2);
+        assertThat(latest.path("actorName").asText()).isEqualTo("Dashboard Owner");
+        var isolated = other.json("GET", "/api/executions/dashboard", null, 200);
+        assertThat(isolated.path("metrics").path("total").asLong()).isZero();
+        assertThat(isolated.path("recentActivity").size()).isZero();
+    }
+
+    @Test
+    void aiCreatesAnEditableManualDraftAndRejectsAnInvalidGraph() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("AI Draft Owner");
+        var draft = owner.json("POST", "/api/workflows/ai-draft", Map.of("prompt", "Read the sample post and summarize it."), 201);
+        assertThat(draft.path("status").asText()).isEqualTo("DRAFT");
+        assertThat(draft.path("activeVersion").isNull()).isTrue();
+        assertThat(draft.path("definition").path("trigger").path("mode").asText()).isEqualTo("MANUAL");
+        var steps = draft.path("definition").path("nodes");
+        assertThat(steps.get(1).path("config").path("sourceStepId").asText()).isEqualTo(steps.get(0).path("id").asText());
+        assertThat(providerRequests.remove().body().path("text").path("format").path("name").asText()).isEqualTo("workflow_draft");
+        assertThat(providerRequests).isEmpty();
+        String workflow = "/api/workflows/" + draft.path("id").asText();
+        assertThat(owner.request("POST", workflow + "/run", null, null).statusCode()).isEqualTo(409);
+        assertThat(owner.request("POST", "/api/workflows/ai-draft", Map.of("prompt", "Test an invalid cycle."), null).statusCode()).isEqualTo(422);
+        assertThat(owner.json("GET", "/api/workflows", null, 200).path("total").asLong()).isEqualTo(1);
+        owner.json("POST", workflow + "/activate", Map.of("revision", draft.path("draftRevision").asInt()), 200);
+        String run = owner.json("POST", workflow + "/run", null, 202).path("runId").asText();
+        await(owner, run, "SUCCEEDED");
+    }
+
     private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {
         return apiStep(id, name, "https://example.com" + path, x, y);
     }
@@ -408,8 +694,13 @@ class ExecutionAccessTest {
         @Bean RestClientCustomizer simulatedProviders(BlockingQueue<ProviderRequest> requests) {
             return builder -> builder.requestInterceptor((request, body, execution) -> {
                 var uri = request.getURI();
+                var input = JSON.readTree(body);
+                boolean generating = "workflow_draft".equals(input.path("text").path("format").path("name").asText());
                 String response = switch (uri.toString()) {
-                    case "https://api.openai.com/v1/responses" -> """
+                    case "https://api.openai.com/v1/responses" -> generating ? JSON.writeValueAsString(Map.of("status", "completed",
+                            "output", List.of(Map.of("type", "message", "content", List.of(Map.of("type", "output_text", "text",
+                                    input.path("input").asText().contains("invalid cycle")
+                                            ? GENERATED_PLAN.replace("\"to\":1", "\"to\":0") : GENERATED_PLAN)))))) : """
                             {"status":"completed","output":[{"type":"message","content":[
                                 {"type":"output_text","text":"Sales summary from the API."}]}]}
                             """;
@@ -417,19 +708,38 @@ class ExecutionAccessTest {
                     default -> throw new java.io.IOException("Unexpected provider request in test.");
                 };
                 requests.add(new ProviderRequest(uri, request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION),
-                        request.getHeaders().getFirst("Idempotency-Key"), JSON.readTree(body)));
+                        request.getHeaders().getFirst("Idempotency-Key"), input));
                 var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
                 result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
                 return result;
             });
         }
         @Bean @Primary HttpActivity testActivity(AtomicBoolean recovered) {
-            return call -> switch (call.url()) {
+            var parallelReads = new CountDownLatch(2);
+            var leftAttempts = new AtomicInteger();
+            return (call, bearer) -> switch (call.url()) {
+                case AUTHENTICATED_API -> ("HEAD".equals(call.method()) ? API_KEY : ROTATED_KEY).equals(bearer)
+                        ? new HttpActivity.Result(200, "{\"authorization\":\"Bearer " + bearer + "\"}", null, false)
+                        : new HttpActivity.Result(401, null, "The API did not accept the key.", false);
                 case FIRST_POST -> new HttpActivity.Result(200, POST_JSON, null, false);
                 case MISSING_POST -> new HttpActivity.Result(404, "{}", "API returned HTTP 404.", false);
                 case "https://example.com/decision-source" -> new HttpActivity.Result(200, """
                         {"post":{"id":1,"title":"First post","tags":["news"],"a/b":true,"nullable":null},"unused":"ignored"}
                         """, null, false);
+                case "https://example.com/parallel-left", "https://example.com/parallel-right" -> {
+                    boolean retry = call.url().endsWith("parallel-left") && leftAttempts.incrementAndGet() == 1;
+                    parallelReads.countDown();
+                    try {
+                        if (!parallelReads.await(3, TimeUnit.SECONDS)) {
+                            yield new HttpActivity.Result(500, null, "The other read did not start concurrently.", false);
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        yield new HttpActivity.Result(null, null, "The test read was interrupted.", false);
+                    }
+                    yield retry ? new HttpActivity.Result(503, null, "Simulate a retry.", true)
+                            : new HttpActivity.Result(200, POST_JSON, null, false);
+                }
                 default -> call.url().endsWith("/transient") && !recovered.get()
                         ? new HttpActivity.Result(503, null, "Test provider unavailable.", true)
                         : new HttpActivity.Result(200, "{\"stub\":true}", null, false);

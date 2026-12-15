@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.UUID;
 
 import org.springframework.http.HttpStatus;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,12 +19,18 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 class ExecutionStore {
     static final String LIVE = "'QUEUED', 'RUNNING', 'WAITING_RETRY'";
+    static final int MAX_STEP_RETRIES = 2;
+    private static final int LEASE_SECONDS = 20;
+    private static final String UNKNOWN_OUTCOME = "The worker stopped before saving the activity result. Check the external service before running this action again.";
+    private static final String OWNED = "id = :run AND status = 'RUNNING' AND lease_token = :token AND lease_until > :now";
     private final JdbcClient jdbc;
     private final JsonMapper json;
+    private final ApplicationEventPublisher events;
 
-    ExecutionStore(JdbcClient jdbc, JsonMapper json) {
+    ExecutionStore(JdbcClient jdbc, JsonMapper json, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.json = json;
+        this.events = events;
     }
 
     @Transactional
@@ -45,7 +52,7 @@ class ExecutionStore {
                 FROM workflow_schedules s
                 JOIN workflows w ON w.id = s.workflow_id AND w.active_version = s.version
                 JOIN workflow_versions v ON v.workflow_id = s.workflow_id AND v.version = s.version
-                WHERE s.next_run_at <= :now AND w.deleted_at IS NULL AND w.status = 'ACTIVE'
+                WHERE NOT s.paused AND s.next_run_at <= :now AND w.deleted_at IS NULL AND w.status = 'ACTIVE'
                 ORDER BY s.next_run_at LIMIT 20 FOR UPDATE OF w SKIP LOCKED
                 """).param("now", timestamp(now)).query((rs, row) -> new Schedule(rs.getObject("id", UUID.class),
                 rs.getInt("version"), instant(rs, "next_run_at"), definition(rs.getString("definition")))).list();
@@ -59,7 +66,7 @@ class ExecutionStore {
 
     private UUID enqueue(UUID workflow, int version, Instant due, Instant now, boolean skip) {
         UUID id = UUID.randomUUID();
-        jdbc.sql("""
+        int inserted = jdbc.sql("""
                 INSERT INTO workflow_runs (id, workflow_id, version, invocation, scheduled_at, status, created_at, finished_at, detail)
                 VALUES (:id, :workflow, :version, :invocation, :scheduled, :status, :now, :finished, :detail)
                 ON CONFLICT (workflow_id, scheduled_at) DO NOTHING
@@ -67,6 +74,7 @@ class ExecutionStore {
                 .param("invocation", due == null ? "MANUAL" : "SCHEDULED").param("scheduled", timestamp(due))
                 .param("status", skip ? "SKIPPED" : "QUEUED").param("now", timestamp(now)).param("finished", skip ? timestamp(now) : null)
                 .param("detail", skip ? "A previous run was still in progress." : null).update();
+        if (inserted != 0 && !skip) events.publishEvent(new RunReady());
         return id;
     }
 
@@ -83,44 +91,91 @@ class ExecutionStore {
                 RETURNING r.id
                 """).param("now", timestamp(now)).query(UUID.class).list();
         for (UUID id : deleted) closeUnfinished(id, now, "CANCELED", "Workflow deleted.");
-        var interrupted = jdbc.sql("""
-                UPDATE workflow_runs SET status = 'FAILED', finished_at = :now, lease_until = NULL, detail = 'Execution was interrupted.'
-                WHERE status = 'RUNNING' AND lease_until <= :now RETURNING id
-                """).param("now", timestamp(now)).query(UUID.class).list();
-        for (UUID id : interrupted) {
-            closeUnfinished(id, now, "FAILED", "Execution was interrupted.");
-        }
-        return jdbc.sql("""
-                WITH claimed AS (
-                    UPDATE workflow_runs SET status = 'RUNNING', started_at = coalesce(started_at, :now),
-                        next_attempt_at = NULL, lease_until = :lease
-                    WHERE id = (SELECT id FROM workflow_runs
-                        WHERE status = 'QUEUED' OR (status = 'WAITING_RETRY' AND next_attempt_at <= :now)
-                        ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-                    RETURNING id, workflow_id, version
+        UUID token = UUID.randomUUID();
+        var claim = jdbc.sql("""
+                WITH candidate AS (
+                    SELECT id, status FROM workflow_runs
+                    WHERE status = 'QUEUED' OR (status = 'WAITING_RETRY' AND next_attempt_at <= :now)
+                        OR (status = 'RUNNING' AND (lease_until IS NULL OR lease_until <= :now))
+                    ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+                ), claimed AS (
+                    UPDATE workflow_runs r SET status = 'RUNNING', started_at = coalesce(r.started_at, :now),
+                        next_attempt_at = NULL, lease_until = :lease, lease_token = :token
+                    FROM candidate WHERE r.id = candidate.id
+                    RETURNING r.id, r.workflow_id, r.version, candidate.status AS previous_status
                 )
-                SELECT c.id, v.definition::text FROM claimed c
+                SELECT c.id, c.previous_status, v.definition::text, w.owner_id FROM claimed c
                 JOIN workflow_versions v ON v.workflow_id = c.workflow_id AND v.version = c.version
-                """).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(90)))
-                .query((rs, row) -> new Job(rs.getObject("id", UUID.class), definition(rs.getString("definition")))).optional();
+                JOIN workflows w ON w.id = c.workflow_id
+                """).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS))).param("token", token)
+                .query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token, rs.getObject("owner_id", UUID.class),
+                        definition(rs.getString("definition"))), "RUNNING".equals(rs.getString("previous_status")))).optional();
+        return claim.filter(picked -> !picked.interrupted() || recover(picked.job(), now)).map(Claim::job);
+    }
+
+    private boolean recover(Job job, Instant now) {
+        var interrupted = progress(job.id()).stream().filter(step -> step.status() == StepStatus.RUNNING).toList();
+        if (interrupted.stream().anyMatch(step -> !safeToRepeat(job, step.id()))) {
+            finish(job, RunStatus.NEEDS_REVIEW, UNKNOWN_OUTCOME, now);
+            return false;
+        }
+        for (var step : interrupted) {
+            boolean retry = step.retries() < MAX_STEP_RETRIES;
+            String detail = retry ? "Worker stopped during this attempt. The step can safely be retried."
+                    : "The worker stopped and this step has no automatic retries left.";
+            finishStep(job, step.id(), step.attempts(), retry ? StepStatus.PENDING : StepStatus.FAILED,
+                    new HttpActivity.Result(null, null, detail, false), now, null);
+        }
+        return true;
+    }
+
+    private boolean safeToRepeat(Job job, UUID step) {
+        return job.definition().nodes().stream().filter(node -> node.id().equals(step)).anyMatch(ExecutionStore::safeToRepeat);
+    }
+
+    static boolean safeToRepeat(WorkflowDefinition.Node node) {
+        return switch (node.type()) {
+            case "DATA_PROCESS", "CONDITION" -> true;
+            case "API_CALL" -> HttpActivity.replayable(node.config().method());
+            default -> false;
+        };
     }
 
     List<Progress> progress(UUID run) {
-        return jdbc.sql("SELECT step_id, status, attempt_count, retry_count, output_preview, detail FROM workflow_run_steps WHERE run_id = :run")
+        return jdbc.sql("SELECT step_id, status, attempt_count, retry_count, output_preview, detail, next_retry_at FROM workflow_run_steps WHERE run_id = :run")
                 .param("run", run).query((rs, row) -> new Progress(rs.getObject("step_id", UUID.class),
                         StepStatus.valueOf(rs.getString("status")), rs.getInt("attempt_count"), rs.getInt("retry_count"),
-                        rs.getString("output_preview"), rs.getString("detail"))).list();
+                        rs.getString("output_preview"), rs.getString("detail"), instant(rs, "next_retry_at"))).list();
     }
 
-    boolean shouldStop(UUID run) {
+    boolean shouldStop(Job job, Instant now) {
         return jdbc.sql("""
-                SELECT r.cancel_requested OR w.deleted_at IS NOT NULL OR r.status <> 'RUNNING'
+                SELECT r.cancel_requested OR w.deleted_at IS NOT NULL
                 FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id WHERE r.id = :run
-                """).param("run", run).query(Boolean.class).single();
+                    AND r.status = 'RUNNING' AND r.lease_token = :token AND r.lease_until > :now
+                """).param("run", job.id()).param("token", job.token()).param("now", timestamp(now))
+                .query(Boolean.class).optional().orElseThrow(LeaseLost::new);
+    }
+
+    void renewLease(Job job, Instant now) {
+        owned("UPDATE workflow_runs SET lease_until = greatest(lease_until, :lease) WHERE " + OWNED, job, now)
+                .param("lease", timestamp(now.plusSeconds(LEASE_SECONDS))).update();
+    }
+
+    private JdbcClient.StatementSpec owned(String sql, Job job, Instant now) {
+        return jdbc.sql(sql).param("run", job.id()).param("token", job.token()).param("now", timestamp(now));
+    }
+
+    private void requireLease(Job job, Instant now) {
+        if (owned("SELECT id FROM workflow_runs WHERE " + OWNED + " FOR UPDATE", job, now)
+                .query(UUID.class).optional().isEmpty()) throw new LeaseLost();
     }
 
     @Transactional
-    public int beginStep(UUID run, UUID step, Instant now) {
+    public int beginStep(Job job, UUID step, Instant now) {
+        int extended = owned("UPDATE workflow_runs SET lease_until = greatest(lease_until, :lease) WHERE " + OWNED, job, now)
+                .param("lease", timestamp(now.plusSeconds(LEASE_SECONDS))).update();
+        if (extended == 0) throw new LeaseLost();
         int count = jdbc.sql("""
                 INSERT INTO workflow_run_steps (run_id, step_id, status, started_at, attempt_count)
                 VALUES (:run, :step, 'RUNNING', :now, 1)
@@ -129,51 +184,62 @@ class ExecutionStore {
                     next_retry_at = NULL, response_status = NULL, output_preview = NULL, detail = NULL,
                     attempt_count = workflow_run_steps.attempt_count + 1
                 RETURNING attempt_count
-                """).param("run", run).param("step", step).param("now", timestamp(now)).query(Integer.class).single();
+                """).param("run", job.id()).param("step", step).param("now", timestamp(now)).query(Integer.class).single();
         jdbc.sql("INSERT INTO workflow_step_attempts (run_id, step_id, attempt, started_at) VALUES (:run, :step, :attempt, :now)")
-                .param("run", run).param("step", step).param("attempt", count).param("now", timestamp(now)).update();
-        jdbc.sql("UPDATE workflow_runs SET lease_until = :lease WHERE id = :run")
-                .param("run", run).param("lease", timestamp(now.plusSeconds(90))).update();
+                .param("run", job.id()).param("step", step).param("attempt", count).param("now", timestamp(now)).update();
         return count;
     }
 
     @Transactional
-    public void finishStep(UUID run, UUID step, int attempt, StepStatus status, HttpActivity.Result result, Instant now, Instant retryAt) {
+    public void finishStep(Job job, UUID step, int attempt, StepStatus status, HttpActivity.Result result, Instant now, Instant retryAt) {
+        requireLease(job, now);
         jdbc.sql("""
                 UPDATE workflow_step_attempts SET finished_at = :now, response_status = :response, detail = :detail
                 WHERE run_id = :run AND step_id = :step AND attempt = :attempt
-                """).param("run", run).param("step", step).param("attempt", attempt).param("now", timestamp(now))
+                """).param("run", job.id()).param("step", step).param("attempt", attempt).param("now", timestamp(now))
                 .param("response", result.statusCode()).param("detail", result.detail()).update();
         jdbc.sql("""
                 UPDATE workflow_run_steps SET status = :status, finished_at = :finished, next_retry_at = :retry,
                     response_status = :response, output_preview = :output, detail = :detail, retry_count = retry_count + :increment
                 WHERE run_id = :run AND step_id = :step
-                """).param("run", run).param("step", step).param("status", status.name())
-                .param("finished", retryAt == null ? timestamp(now) : null).param("retry", timestamp(retryAt))
+                """).param("run", job.id()).param("step", step).param("status", status.name())
+                .param("finished", status.terminal() ? timestamp(now) : null).param("retry", timestamp(retryAt))
                 .param("response", result.statusCode()).param("output", result.output()).param("detail", result.detail())
-                .param("increment", retryAt == null ? 0 : 1).update();
-        if (retryAt != null) {
-            jdbc.sql("UPDATE workflow_runs SET status = 'WAITING_RETRY', next_attempt_at = :next, lease_until = NULL WHERE id = :run")
-                    .param("run", run).param("next", timestamp(retryAt)).update();
-        }
+                .param("increment", retryAt != null || status == StepStatus.PENDING ? 1 : 0).update();
     }
 
-    void skipStep(UUID run, UUID step, Instant now) {
+    void waitForRetry(Job job, Instant retryAt, Instant now) {
+        int updated = owned("""
+                UPDATE workflow_runs SET status = 'WAITING_RETRY', next_attempt_at = :next, lease_until = NULL, lease_token = NULL WHERE
+                """ + OWNED, job, now).param("next", timestamp(retryAt)).update();
+        if (updated == 0) throw new LeaseLost();
+    }
+
+    @Transactional
+    public void skipStep(Job job, UUID step, Instant now) {
+        requireLease(job, now);
         jdbc.sql("""
                 INSERT INTO workflow_run_steps (run_id, step_id, status, finished_at, detail)
                 VALUES (:run, :step, 'SKIPPED', :now, 'The required predecessor outcome did not occur.')
                 ON CONFLICT (run_id, step_id) DO UPDATE SET status = 'SKIPPED', finished_at = EXCLUDED.finished_at,
-                    detail = EXCLUDED.detail
-                """).param("run", run).param("step", step).param("now", timestamp(now)).update();
+                    detail = EXCLUDED.detail, next_retry_at = NULL
+                """).param("run", job.id()).param("step", step).param("now", timestamp(now)).update();
     }
 
     @Transactional
-    public void finish(UUID run, RunStatus status, String detail, Instant now) {
-        jdbc.sql("""
+    public void finish(Job job, RunStatus status, String detail, Instant now) {
+        int updated = owned("""
                 UPDATE workflow_runs SET status = :status, detail = :detail, finished_at = :now,
-                    next_attempt_at = NULL, lease_until = NULL WHERE id = :run AND status = 'RUNNING'
-                """).param("run", run).param("status", status.name()).param("detail", detail).param("now", timestamp(now)).update();
-        if (status == RunStatus.CANCELED || status == RunStatus.FAILED) closeUnfinished(run, now, status.name(), detail);
+                    next_attempt_at = NULL, lease_until = NULL, lease_token = NULL WHERE
+                """ + OWNED, job, now).param("status", status.name()).param("detail", detail).update();
+        if (updated != 0 && status != RunStatus.SUCCEEDED) closeUnfinished(job.id(), now, status.name(), detail);
+    }
+
+    @Transactional
+    public void fail(Job job, String detail, Instant now) {
+        requireLease(job, now);
+        boolean uncertain = progress(job.id()).stream().anyMatch(step -> step.status() == StepStatus.RUNNING && !safeToRepeat(job, step.id()));
+        finish(job, uncertain ? RunStatus.NEEDS_REVIEW : RunStatus.FAILED, uncertain ? UNKNOWN_OUTCOME : detail, now);
     }
 
     private void closeUnfinished(UUID run, Instant now, String status, String detail) {
@@ -236,6 +302,7 @@ class ExecutionStore {
         jdbc.sql("""
                 UPDATE workflow_runs SET status = 'QUEUED', finished_at = NULL, detail = NULL, cancel_requested = false WHERE id = :run
                 """).param("run", run).update();
+        events.publishEvent(new RunReady());
     }
 
     WorkflowDefinition definition(String document) {
@@ -253,14 +320,18 @@ class ExecutionStore {
 
     private static ResponseStatusException conflict(String detail) { return new ResponseStatusException(HttpStatus.CONFLICT, detail); }
 
-    enum RunStatus { QUEUED, RUNNING, WAITING_RETRY, SUCCEEDED, FAILED, SKIPPED, CANCELED }
+    enum RunStatus { QUEUED, RUNNING, WAITING_RETRY, SUCCEEDED, FAILED, SKIPPED, CANCELED, NEEDS_REVIEW }
     enum StepStatus {
-        PENDING, RUNNING, WAITING_RETRY, SUCCEEDED, FAILED, SKIPPED, CANCELED;
-        boolean terminal() { return this == SUCCEEDED || this == FAILED || this == SKIPPED || this == CANCELED; }
+        PENDING, RUNNING, WAITING_RETRY, SUCCEEDED, FAILED, SKIPPED, CANCELED, NEEDS_REVIEW;
+        boolean terminal() { return this != PENDING && this != RUNNING && this != WAITING_RETRY; }
     }
 
-    record Job(UUID id, WorkflowDefinition definition) {}
-    record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail) {}
+    static final class LeaseLost extends RuntimeException {}
+
+    record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition) {}
+    record RunReady() {}
+    record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail, Instant retryAt) {}
+    private record Claim(Job job, boolean interrupted) {}
     private record Active(Integer version) {}
     private record Schedule(UUID workflow, int version, Instant dueAt, WorkflowDefinition definition) {}
     private record ResumePlan(UUID workflow, RunStatus status, WorkflowDefinition definition) {}

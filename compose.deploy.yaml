@@ -1,0 +1,105 @@
+name: flowforge-deploy
+
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-flowforge}
+      POSTGRES_USER: ${POSTGRES_USER:-flowforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment env file}
+    volumes:
+      - deploy-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  core: &flowforge-backend
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &flowforge-backend-env
+      FLOWFORGE_BIND_ADDRESS: 0.0.0.0
+      FLOWFORGE_DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-flowforge}
+      POSTGRES_USER: ${POSTGRES_USER:-flowforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment env file}
+      SERVER_FORWARD_HEADERS_STRATEGY: framework
+      FLOWFORGE_PUBLIC_ORIGIN: ${FLOWFORGE_PUBLIC_ORIGIN:-http://localhost:8088}
+      FLOWFORGE_SECURE_COOKIES: ${FLOWFORGE_SECURE_COOKIES:-false}
+      FLOWFORGE_POLICY_VERSION: ${FLOWFORGE_POLICY_VERSION:-local-preview}
+      FLOWFORGE_TERMS_URL: ${FLOWFORGE_TERMS_URL:-}
+      FLOWFORGE_PRIVACY_URL: ${FLOWFORGE_PRIVACY_URL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      FLOWFORGE_RESET_FROM: ${FLOWFORGE_RESET_FROM:-}
+      FLOWFORGE_WORKFLOW_RESEND_API_KEY: ${FLOWFORGE_WORKFLOW_RESEND_API_KEY:-}
+      FLOWFORGE_WORKFLOW_EMAIL_FROM: ${FLOWFORGE_WORKFLOW_EMAIL_FROM:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      FLOWFORGE_AI_SUMMARY_PROVIDER: ${FLOWFORGE_AI_SUMMARY_PROVIDER:-openai}
+      FLOWFORGE_OLLAMA_MODEL: ${FLOWFORGE_OLLAMA_MODEL:-qwen2.5:1.5b}
+      FLOWFORGE_OLLAMA_ORIGIN: http://ollama:11434
+      FLOWFORGE_HTTP_ALLOWED_HOSTS: ${FLOWFORGE_HTTP_ALLOWED_HOSTS:-jsonplaceholder.typicode.com}
+      FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY: ${FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY:-}
+      FLOWFORGE_WORKFLOW_JOBS_ENABLED: ${FLOWFORGE_WORKFLOW_JOBS_ENABLED:-true}
+      FLOWFORGE_WORKFLOW_RABBIT_ENABLED: ${FLOWFORGE_WORKFLOW_RABBIT_ENABLED:-false}
+      FLOWFORGE_WORKFLOW_RUN_POLL_MS: ${FLOWFORGE_WORKFLOW_RUN_POLL_MS:-1000}
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-flowforge}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-local-rabbit-only-change-me}
+
+  worker:
+    <<: *flowforge-backend
+    profiles: [worker]
+    environment:
+      <<: *flowforge-backend-env
+      FLOWFORGE_WORKFLOW_JOBS_ENABLED: 'true'
+
+  rabbitmq:
+    image: rabbitmq:4.3-alpine
+    profiles: [worker]
+    hostname: flowforge-rabbit
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-flowforge}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-local-rabbit-only-change-me}
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  ollama:
+    image: ollama/ollama:0.40.22
+    profiles: [ollama]
+    restart: unless-stopped
+    environment:
+      OLLAMA_NO_CLOUD: '1'
+    volumes:
+      - ollama-models:/root/.ollama
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on: [core]
+    environment:
+      FLOWFORGE_SITE_ADDRESS: ${FLOWFORGE_SITE_ADDRESS:-:80}
+    ports:
+      - "${FLOWFORGE_DEPLOY_BIND:-127.0.0.1}:${FLOWFORGE_DEPLOY_HTTP_PORT:-8088}:80"
+      - "${FLOWFORGE_DEPLOY_BIND:-127.0.0.1}:${FLOWFORGE_DEPLOY_HTTPS_PORT:-8443}:443"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  deploy-postgres:
+  caddy-data:
+  caddy-config:
+  ollama-models:
+  rabbit-data:

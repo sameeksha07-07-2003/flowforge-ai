@@ -1,12 +1,12 @@
 import { apiMutation, apiRequest } from '../../auth/api'
 import type { Definition } from '../builder/builderApi'
 
-export const runStatuses = ['QUEUED', 'RUNNING', 'WAITING_RETRY', 'SUCCEEDED', 'FAILED', 'SKIPPED', 'CANCELED'] as const
+export const runStatuses = ['QUEUED', 'RUNNING', 'WAITING_RETRY', 'SUCCEEDED', 'FAILED', 'NEEDS_REVIEW', 'SKIPPED', 'CANCELED'] as const
 export type RunStatus = typeof runStatuses[number]
 export type ActivityStatus = Exclude<RunStatus, 'QUEUED'> | 'PENDING'
 export const statusLabels: Record<RunStatus | ActivityStatus, string> = {
   QUEUED: 'Queued', RUNNING: 'Running', WAITING_RETRY: 'Waiting to Retry', SUCCEEDED: 'Succeeded', FAILED: 'Failed',
-  SKIPPED: 'Skipped', CANCELED: 'Canceled', PENDING: 'Pending',
+  NEEDS_REVIEW: 'Needs Review', SKIPPED: 'Skipped', CANCELED: 'Canceled', PENDING: 'Pending',
 }
 
 export type Run = {

@@ -51,7 +51,7 @@ function BuilderLoader({ id, backTo }: { id: string; backTo: string }) {
   </section>
 }
 
-type Operation = 'save' | 'validate' | 'review' | 'activate' | 'run'
+type Operation = 'save' | 'validate' | 'review' | 'activate' | 'run' | 'pause' | 'resume'
 
 function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; backTo: string; reload: () => void }) {
   const { endSession } = useWorkspace()
@@ -187,6 +187,13 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
         navigate(`/executions/${receipt.runId}`)
         return
       }
+      if (operation === 'pause' || operation === 'resume') {
+        const result = await api.setSchedulePaused(operation === 'pause')
+        setSaved(current => ({ ...current, nextRunAt: result.nextRunAt, activeTimeZone: result.activeTimeZone,
+          schedulePaused: result.schedulePaused }))
+        setNotice(result.schedulePaused ? 'Schedule paused.' : 'Schedule resumed.')
+        return
+      }
       if (operation === 'activate') closeActivation()
       const result = operation === 'save' ? await api.save(saved.draftRevision, definition) : await api.activate(saved.draftRevision)
       setSaved(result)
@@ -196,7 +203,7 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
     } catch (reason) {
       if (reason instanceof AuthError) {
         if (reason.status === 401) { endSession(); return }
-        if (reason.status === 409 && operation !== 'run') {
+        if (reason.status === 409 && (operation === 'save' || operation === 'activate')) {
           setConflict(true)
           setError('This draft changed since you opened it. Reload it to continue.')
         } else if (reason.status === 404) setError('This workflow is no longer available.')
@@ -245,10 +252,16 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
           </button>}
         </div>
         {dirty && !conflict && <p className="builder-activation-hint" id="builder-activation-hint">Save Draft to enable Activate.</p>}
-        {(saved.nextRunAt || nextPreview) && <p className="builder-trigger-next">
-          {saved.nextRunAt && <span><strong>Active schedule</strong> {formatTriggerTime(saved.nextRunAt, saved.activeTimeZone)}</span>}
+        {(saved.nextRunAt || saved.schedulePaused || nextPreview) && <div className="builder-trigger-next">
+          {(saved.nextRunAt || saved.schedulePaused) && <div className="builder-schedule-control">
+            <span><strong>Active schedule</strong> {saved.schedulePaused ? 'Paused' : formatTriggerTime(saved.nextRunAt!, saved.activeTimeZone)}</span>
+            <button className="workspace-button workspace-secondary" type="button" disabled={!!busy}
+              onClick={() => void perform(saved.schedulePaused ? 'resume' : 'pause')}>
+              {saved.schedulePaused ? 'Resume schedule' : 'Pause schedule'}
+            </button>
+          </div>}
           {nextPreview && <span><strong>Draft preview</strong> {formatTriggerTime(nextPreview, trigger.timeZone)}</span>}
-        </p>}
+        </div>}
       </div>
     </header>
 

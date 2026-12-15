@@ -41,11 +41,13 @@ class WorkflowController {
     private final Workflows workflows;
     private final WorkflowBuilder builder;
     private final ExecutionStore executions;
+    private final WorkflowDraftGenerator generator;
 
-    WorkflowController(Workflows workflows, WorkflowBuilder builder, ExecutionStore executions) {
+    WorkflowController(Workflows workflows, WorkflowBuilder builder, ExecutionStore executions, WorkflowDraftGenerator generator) {
         this.workflows = workflows;
         this.builder = builder;
         this.executions = executions;
+        this.generator = generator;
     }
 
     @PostMapping
@@ -63,6 +65,12 @@ class WorkflowController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Use a valid page, page size and search term.");
         }
         return workflows.list(owner(authentication), nameQuery, status, page, size);
+    }
+
+    @PostMapping("/ai-draft")
+    ResponseEntity<BuilderState> createAiDraft(Authentication authentication, @Valid @RequestBody DraftPrompt request) {
+        var draft = generator.generate(request.prompt().strip());
+        return ResponseEntity.status(HttpStatus.CREATED).body(builder.createGeneratedDraft(owner(authentication), draft));
     }
 
     @GetMapping("/stats")
@@ -84,7 +92,7 @@ class WorkflowController {
     Validation validateDraft(Authentication authentication, @PathVariable UUID id,
                              @Valid @RequestBody WorkflowDefinition definition) {
         if (!workflows.exists(owner(authentication), id)) throw unavailable();
-        var issues = builder.activationIssues(definition);
+        var issues = builder.activationIssues(owner(authentication), definition);
         Instant next = definition.trigger().issues().isEmpty() ? definition.trigger().nextAfter(Instant.now()) : null;
         return new Validation(issues.isEmpty(), issues, next);
     }
@@ -92,6 +100,11 @@ class WorkflowController {
     @PostMapping("/{id}/activate")
     BuilderState activate(Authentication authentication, @PathVariable UUID id, @Valid @RequestBody Activate form) {
         return builder.activate(owner(authentication), id, form.revision());
+    }
+
+    @PutMapping("/{id}/schedule")
+    BuilderState schedule(Authentication authentication, @PathVariable UUID id, @Valid @RequestBody Schedule form) {
+        return builder.setSchedulePaused(owner(authentication), id, form.paused());
     }
 
     @PostMapping("/{id}/run")
@@ -165,6 +178,8 @@ class WorkflowController {
     record SaveDraft(@NotNull @PositiveOrZero Integer revision, @NotNull @Valid WorkflowDefinition definition) {}
 
     record Activate(@NotNull @PositiveOrZero Integer revision) {}
+    record Schedule(@NotNull Boolean paused) {}
+    record DraftPrompt(@NotBlank @Size(max = 2000) String prompt) {}
 
     record Validation(boolean valid, List<Issue> issues, Instant nextRunAt) {}
     record RunReceipt(UUID runId) {}

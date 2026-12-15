@@ -54,6 +54,10 @@ API Call activities send requests to configured public HTTPS hosts. JSONPlacehol
 
 Schedules launch the approved version while the backend is running. Activating a Manual version removes that workflow’s schedule. Each scheduled occurrence is claimed once, and an overlapping occurrence is recorded as skipped. A failure-handling branch can finish successfully while the run still shows the original step failure. Resume a failed GET or HEAD step from Run Details to keep prior successful steps and their results.
 
+Use **Pause schedule** beside the active schedule in the Builder to stop future scheduled runs. **Run Now** is still available, and existing runs can finish. **Resume schedule** calculates the next future occurrence in the workflow’s time zone. Missed times are skipped. Activating another scheduled version preserves the pause.
+
+After a worker stops, the runner can reclaim its expired 20-second lease and continue the same run using saved step results. It can retry interrupted GET, HEAD, Data Process, and Condition steps within the retry limit. If an email, AI request, or write API step stopped before its result was saved, the run shows **Needs Review**. Check the external service before repeating that operation.
+
 Connect `API Call → AI Summary → Send Email` with green Success arrows. In each receiving activity, use **Source output** to select the directly connected activity whose saved output preview it should use. Connect a separate **Send Email** step to the API Call's red Failure arrow and enable **Include failure details** to send an alert if the API call fails.
 
 - **AI Summary** sends the selected output preview and the optional summary instructions to the configured provider. OpenAI is the default. Set `OPENAI_API_KEY` for OpenAI. The default model is `gpt-5.4-mini` and can be overridden with `FLOWFORGE_OPENAI_MODEL`.
@@ -67,6 +71,28 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 - **Condition** compares a field such as `/authorId` with a number, text, or Boolean value. Numbers also support greater-than and less-than comparisons. A valid result takes the matching **True** or **False** path. Missing fields and values of the wrong type fail the step. Run Details shows the saved result or error.
 - To join both paths, connect them to the same step. It runs once after the selected predecessors meet their required outcomes. If the shared step needs source output, connect an earlier step whose output is available on both routes.
 
+## Dashboard
+
+The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
+
+## Create with AI
+
+On **My Workflows**, choose **Create with AI** and describe the steps and branches you want. The configured OpenAI or Ollama model proposes a graph with a Manual trigger. FlowForge checks the graph and opens the saved draft in the Builder. Review the URLs, recipients, and conditions and fill in missing details. Use the normal validation and activation controls when you’re ready to run it.
+
+## Saved connections
+
+Set `FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY` to one stable 32-byte Base64 key in the backend environment. Keep that value with your deployment secrets and database backups. On Windows, generate it locally with:
+
+```powershell
+$flowforgeConnectionBytes = New-Object byte[] 32
+$flowforgeConnectionRng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$flowforgeConnectionRng.GetBytes($flowforgeConnectionBytes)
+$flowforgeConnectionRng.Dispose()
+[Convert]::ToBase64String($flowforgeConnectionBytes)
+```
+
+Restart the backend, open **Connections**, and save an API bearer token for an HTTPS origin in the configured host allowlist, or save a Resend key with a verified sender. Use **Test** to run a HEAD check on the saved API origin or send a Resend test message to an inbox you control. Select the connection in an appropriate Builder step and activate the draft. Replacing a key keeps the reference in approved workflows. Removing a connection makes steps that reference it fail with a configuration error until a replacement is selected. The Builder never stores the key in a version.
+
 ## Verify
 
 - In `frontend`, run `npm.cmd run build` to type-check and build the production UI.
@@ -75,6 +101,53 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 
 ## GitHub Actions and release downloads
 
-**FlowForge CI and Delivery** runs on pull requests into `main`, pushes to `main`, and pushes of version tags such as `v0.1.0`. The workflow starts a fresh PostgreSQL database, checks that the database-backed tests actually ran, builds the backend JAR, and type-checks and builds the frontend. CI uses simulated provider responses and requires no live provider keys.
+**FlowForge CI and Delivery** runs on pull requests into `main`, pushes to `main`, and pushes of version tags such as `v0.1.0`. The workflow starts a fresh PostgreSQL database, checks that the database-backed tests actually ran, builds the backend JAR, and type-checks and builds the frontend. It then starts a disposable Docker stack and checks the health endpoint and Dashboard route through Caddy. CI requires no live provider keys.
 
 Open the pull request's **Checks** tab or the repository's **Actions** tab to see the result and logs. For a version tag, a passing run also provides a `flowforge-<tag>` download under **Artifacts**. It contains `backend/flowforge-core.jar` and the static frontend in `frontend/`. The download is ready for a separate deployment step. To host it, run the JAR with Java 21 and a configured PostgreSQL database, and serve the frontend with single-page app routing and the same-origin backend routes shown in `frontend/vite.config.ts`.
+
+## Run the deployment locally with Docker
+
+1. Start Docker Desktop, then copy the sample deployment settings and start the stack from the repo root.
+
+   ```powershell
+   Copy-Item deploy.env.example .env.deploy
+   docker compose --env-file .env.deploy -f compose.deploy.yaml up -d --build
+   ```
+
+2. Open [FlowForge](http://localhost:8088/login). Check [application health](http://localhost:8088/api/health) for `UP`. The deployment has its own PostgreSQL volume. You can sign up with a new test account and demo the API Call, Data Process, and Condition steps. Set any live provider credentials in `.env.deploy` if you want to test AI Summary or Send Email.
+3. Stop the demo with `docker compose --env-file .env.deploy -f compose.deploy.yaml down`. This keeps the deployment database volume for the next start.
+
+To use Ollama for **AI Summary** and **Create with AI** on the Docker host, set `FLOWFORGE_AI_SUMMARY_PROVIDER=ollama` in `.env.deploy`. Start the optional Ollama container and download the model once. Use the same model name for the pull and `FLOWFORGE_OLLAMA_MODEL`.
+
+```sh
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile ollama up -d --build
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile ollama exec ollama ollama pull qwen2.5:1.5b
+```
+
+The model is kept in a Docker volume, and the Ollama API is available only on the Docker network. This uses the host's CPU and memory and requires no OpenAI key. Include `--profile ollama` when stopping or starting this stack.
+
+Within a run, up to three ready read-only API calls, Data Process steps, or Conditions can execute at the same time. A step with multiple incoming connections waits for the upstream steps to finish and then checks their required outcomes. AI calls, email, and API writes execute individually. Run Details show a separate attempt history for each step, including any retries.
+
+For a separate workflow worker, set `FLOWFORGE_WORKFLOW_JOBS_ENABLED=false` on the web backend by adding it to `.env.deploy`. Set `FLOWFORGE_WORKFLOW_RABBIT_ENABLED=true`, `FLOWFORGE_WORKFLOW_RUN_POLL_MS=5000`, and choose a new `RABBITMQ_PASSWORD`. Start the `worker` profile. Add `--profile ollama` to these commands if you use Ollama.
+
+```sh
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile worker up -d --build
+docker compose --env-file .env.deploy -f compose.deploy.yaml --profile worker ps
+```
+
+The worker processes runs and checks schedules. RabbitMQ wakes the worker when a run is queued. PostgreSQL holds the run, step results, retry times, and worker lease. If RabbitMQ is unavailable, the worker checks PostgreSQL at the configured interval, so pending runs can still start. Add `--scale worker=2` to the start command to run two worker containers. Each worker claims a different run, and the application keeps one active run per workflow.
+
+For a public Linux host with Docker Compose, point your domain at the server and allow inbound TCP ports 80 and 443. In `.env.deploy`, set `FLOWFORGE_SITE_ADDRESS` to the domain, `FLOWFORGE_PUBLIC_ORIGIN` to its HTTPS URL, and `FLOWFORGE_SECURE_COOKIES=true`. Set `FLOWFORGE_DEPLOY_BIND=0.0.0.0`, `FLOWFORGE_DEPLOY_HTTP_PORT=80`, and `FLOWFORGE_DEPLOY_HTTPS_PORT=443`. Use a new database password and set the published policy URLs and version. Run the same Compose start command from the tested checkout. If you enable Google sign-in, register the matching hosted callback URI from the authentication section. Caddy serves the frontend and HTTPS, and PostgreSQL stays on the Docker network.
+
+## Deploy a public cloud demo
+
+1. Deploy the React app on [Vercel](https://vercel.com/docs/frameworks/frontend/vite) using `frontend` as the root directory and the Vite preset. Use the same Git branch for the frontend and backend. In the deployed frontend, review and open `/terms` and `/privacy`. Use the published text and version that the demo operator has approved.
+2. Create a separate [Neon](https://neon.com/docs/get-started/connect-neon) database for the demo. Copy the direct connection details and keep them in the hosting dashboard. The app creates its tables at startup.
+3. In Render, create a [Blueprint](https://render.com/docs/infrastructure-as-code) from `render.yaml`. It provisions one Free Docker web service. Enter `FLOWFORGE_DB_URL` as `jdbc:postgresql://NEON_HOST/DATABASE?sslmode=require&channelBinding=require` and fill in `POSTGRES_USER` and `POSTGRES_PASSWORD` separately. Use the frontend's HTTPS origin without a trailing slash as `FLOWFORGE_PUBLIC_ORIGIN`. Set `FLOWFORGE_TERMS_URL` and `FLOWFORGE_PRIVACY_URL` to that origin with `/terms` and `/privacy` appended. Open `/api/health` on the Render URL and look for `UP`.
+4. In Vercel, set `FLOWFORGE_BACKEND_ORIGIN` to the public Render URL and redeploy. `frontend/vercel.mjs` forwards API and sign-in requests to Render, and direct page links open the React app. Verify `/api/health` through the Vercel URL, then sign up with a fresh demo account and use **Run Now** in a workflow.
+
+To enable hosted AI Summary and Create with AI, add `FLOWFORGE_AI_SUMMARY_PROVIDER=cloudflare`, `FLOWFORGE_CLOUDFLARE_ACCOUNT_ID`, and a scoped `FLOWFORGE_CLOUDFLARE_AI_TOKEN` in Render. Create the token in the [Workers AI dashboard](https://developers.cloudflare.com/workers-ai/get-started/rest-api/). The default model is `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Keep the account on Workers Free to stay within its free inference allowance.
+
+For hosted RabbitMQ, create a [CloudAMQP Little Lemur](https://www.cloudamqp.com/plans/) broker and save its `amqps://` URL as `SPRING_RABBITMQ_ADDRESSES` in Render. Set `FLOWFORGE_WORKFLOW_RABBIT_ENABLED=true`. The worker runs in the same Render service. When Render sleeps, scheduled runs wait until the service wakes. Use the Docker deployment on an always-running host for a separate worker and schedules that must run on time.
+
+To test email in the shared demo, add a saved Resend connection from the FlowForge Connections page only to your demo account. For Resend's test sender, use the email address associated with your Resend account as the recipient.

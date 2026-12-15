@@ -161,9 +161,11 @@ a:focus-visible, button:focus-visible, input[type="checkbox"]:focus-visible {
 .notice.success { border-color: #b9deca; background: #f0fbf4; color: #205c40; }
 .auth-back { margin: 22px 0 0; font-size: 14px; }
 
-.policy-page { min-height: 100svh; max-width: 1120px; margin: 0 auto; padding: 34px 25px; }
+.policy-page { min-height: 100svh; max-width: 760px; margin: 0 auto; padding: 34px 25px; }
 .policy-page h1 { letter-spacing: -.035em; font-size: clamp(25px, 4vw, 42px); }
-.policy-page p { color: #55466e; line-height: 1.6; }
+.policy-page h2 { font-size: 1.15rem; margin-top: 1.5rem; }
+.policy-page p, .policy-page li { color: #55466e; line-height: 1.6; }
+.policy-page li + li { margin-top: 0.35rem; }
 
 @media (max-width: 860px) {
   .auth-shell { display: block; background: #f5effc; }
