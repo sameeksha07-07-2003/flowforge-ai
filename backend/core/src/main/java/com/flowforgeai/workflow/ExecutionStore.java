@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
+import io.opentelemetry.context.Context;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -26,11 +27,13 @@ class ExecutionStore {
     private final JdbcClient jdbc;
     private final JsonMapper json;
     private final WorkflowDispatchOutbox outbox;
+    private final WorkflowTelemetry telemetry;
 
-    ExecutionStore(JdbcClient jdbc, JsonMapper json, WorkflowDispatchOutbox outbox) {
+    ExecutionStore(JdbcClient jdbc, JsonMapper json, WorkflowDispatchOutbox outbox, WorkflowTelemetry telemetry) {
         this.jdbc = jdbc;
         this.json = json;
         this.outbox = outbox;
+        this.telemetry = telemetry;
     }
 
     @Transactional
@@ -66,15 +69,23 @@ class ExecutionStore {
 
     private UUID enqueue(UUID workflow, int version, Instant due, Instant now, boolean skip) {
         UUID id = UUID.randomUUID();
-        int inserted = jdbc.sql("""
-                INSERT INTO workflow_runs (id, workflow_id, version, invocation, scheduled_at, status, created_at, finished_at, detail)
-                VALUES (:id, :workflow, :version, :invocation, :scheduled, :status, :now, :finished, :detail)
-                ON CONFLICT (workflow_id, scheduled_at) DO NOTHING
-                """).param("id", id).param("workflow", workflow).param("version", version)
-                .param("invocation", due == null ? "MANUAL" : "SCHEDULED").param("scheduled", timestamp(due))
-                .param("status", skip ? "SKIPPED" : "QUEUED").param("now", timestamp(now)).param("finished", skip ? timestamp(now) : null)
-                .param("detail", skip ? "A previous run was still in progress." : null).update();
-        if (inserted != 0 && !skip) outbox.recordReady(id, now);
+        RunStatus status = skip ? RunStatus.SKIPPED : RunStatus.QUEUED;
+        try (var trace = telemetry.start(due == null ? "workflow.enqueue.manual" : "workflow.enqueue.scheduled",
+                due == null ? Context.current() : Context.root(), id)) {
+            int inserted = jdbc.sql("""
+                    INSERT INTO workflow_runs (id, workflow_id, version, invocation, scheduled_at, status, created_at, finished_at, detail, traceparent)
+                    VALUES (:id, :workflow, :version, :invocation, :scheduled, :status, :now, :finished, :detail, :traceparent)
+                    ON CONFLICT (workflow_id, scheduled_at) DO NOTHING
+                    """).param("id", id).param("workflow", workflow).param("version", version)
+                    .param("invocation", due == null ? "MANUAL" : "SCHEDULED").param("scheduled", timestamp(due))
+                    .param("status", status.name()).param("now", timestamp(now)).param("finished", skip ? timestamp(now) : null)
+                    .param("detail", skip ? "A previous run was still in progress." : null).param("traceparent", trace.traceparent()).update();
+            if (inserted != 0) {
+                if (!skip) outbox.recordReady(id, now);
+                telemetry.transition(id, status, trace.traceparent());
+                trace.outcome(status.name(), false);
+            }
+        }
         return id;
     }
 
@@ -88,9 +99,13 @@ class ExecutionStore {
         var deleted = jdbc.sql("""
                 UPDATE workflow_runs r SET status = 'CANCELED', finished_at = :now, next_attempt_at = NULL, detail = 'Workflow deleted.'
                 FROM workflows w WHERE w.id = r.workflow_id AND w.deleted_at IS NOT NULL AND r.status IN ('QUEUED', 'WAITING_RETRY')
-                RETURNING r.id
-                """).param("now", timestamp(now)).query(UUID.class).list();
-        for (UUID id : deleted) closeUnfinished(id, now, "CANCELED", "Workflow deleted.");
+                RETURNING r.id, r.traceparent
+                """).param("now", timestamp(now)).query((rs, row) -> new CanceledRun(
+                rs.getObject("id", UUID.class), rs.getString("traceparent"))).list();
+        for (var run : deleted) {
+            closeUnfinished(run.id(), now, "CANCELED", "Workflow deleted.");
+            telemetry.transition(run.id(), RunStatus.CANCELED, run.traceparent());
+        }
         return claimMatching(now, null);
     }
 
@@ -118,17 +133,37 @@ class ExecutionStore {
                     UPDATE workflow_runs r SET status = 'RUNNING', started_at = coalesce(r.started_at, :now),
                         next_attempt_at = NULL, lease_until = :lease, lease_token = :token
                     FROM candidate WHERE r.id = candidate.id
-                    RETURNING r.id, r.workflow_id, r.version, candidate.status AS previous_status
+                    RETURNING r.id, r.workflow_id, r.version, r.traceparent, candidate.status AS previous_status
                 )
-                SELECT c.id, c.previous_status, v.definition::text, w.owner_id FROM claimed c
+                SELECT c.id, c.previous_status, c.traceparent, v.definition::text, w.owner_id FROM claimed c
                 JOIN workflow_versions v ON v.workflow_id = c.workflow_id AND v.version = c.version
                 JOIN workflows w ON w.id = c.workflow_id
                 """.formatted(eligible)).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS)))
                 .param("token", token);
         if (runId != null) statement.param("run", runId);
         var claim = statement.query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token, rs.getObject("owner_id", UUID.class),
-                        definition(rs.getString("definition"))), "RUNNING".equals(rs.getString("previous_status")))).optional();
-        return claim.filter(picked -> !picked.interrupted() || recover(picked.job(), now)).map(Claim::job);
+                        definition(rs.getString("definition")), rs.getString("traceparent")), rs.getString("previous_status"))).optional();
+        return claim.flatMap(picked -> {
+            Job job = picked.job();
+            if (job.traceparent() == null) {
+                // Executions created before the migration receive a trace on their first claim.
+                try (var trace = telemetry.start("workflow.trace.recovered", Context.root(), job.id())) {
+                    String parent = trace.traceparent();
+                    owned("UPDATE workflow_runs SET traceparent = :traceparent WHERE " + OWNED, job, now)
+                            .param("traceparent", parent).update();
+                    job = new Job(job.id(), job.token(), job.owner(), job.definition(), parent);
+                }
+            }
+            telemetry.claimed(job.id(), picked.previousStatus(), job.traceparent(), runId == null ? "DATABASE" : "RABBITMQ");
+            if ("RUNNING".equals(picked.previousStatus())) {
+                try (var trace = telemetry.start("workflow.recover", WorkflowTelemetry.restored(job.traceparent()), job.id())) {
+                    boolean recovered = recover(job, now);
+                    trace.outcome(recovered ? "RECOVERED" : "NEEDS_REVIEW", !recovered);
+                    if (!recovered) return java.util.Optional.empty();
+                }
+            }
+            return java.util.Optional.of(job);
+        });
     }
 
     private boolean recover(Job job, Instant now) {
@@ -231,6 +266,7 @@ class ExecutionStore {
                 UPDATE workflow_runs SET status = 'WAITING_RETRY', next_attempt_at = :next, lease_until = NULL, lease_token = NULL WHERE
                 """ + OWNED, job, now).param("next", timestamp(retryAt)).update();
         if (updated == 0) throw new LeaseLost();
+        telemetry.transition(job.id(), RunStatus.WAITING_RETRY, job.traceparent());
     }
 
     @Transactional
@@ -250,7 +286,9 @@ class ExecutionStore {
                 UPDATE workflow_runs SET status = :status, detail = :detail, finished_at = :now,
                     next_attempt_at = NULL, lease_until = NULL, lease_token = NULL WHERE
                 """ + OWNED, job, now).param("status", status.name()).param("detail", detail).update();
-        if (updated != 0 && status != RunStatus.SUCCEEDED) closeUnfinished(job.id(), now, status.name(), detail);
+        if (updated == 0) throw new LeaseLost();
+        if (status != RunStatus.SUCCEEDED) closeUnfinished(job.id(), now, status.name(), detail);
+        telemetry.transition(job.id(), status, job.traceparent());
     }
 
     @Transactional
@@ -272,10 +310,12 @@ class ExecutionStore {
 
     @Transactional
     public void cancel(UUID owner, UUID run, Instant now) {
-        String status = jdbc.sql("""
-                SELECT r.status FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
+        var state = jdbc.sql("""
+                SELECT r.status, r.traceparent FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
                 WHERE r.id = :run AND w.owner_id = :owner AND w.deleted_at IS NULL FOR UPDATE OF r
-                """).param("owner", owner).param("run", run).query(String.class).optional().orElseThrow(ExecutionStore::notFound);
+                """).param("owner", owner).param("run", run).query((rs, row) -> new RunState(
+                rs.getString("status"), rs.getString("traceparent"))).optional().orElseThrow(ExecutionStore::notFound);
+        String status = state.status();
         if ("RUNNING".equals(status)) {
             jdbc.sql("UPDATE workflow_runs SET cancel_requested = true WHERE id = :run").param("run", run).update();
         } else if ("QUEUED".equals(status) || "WAITING_RETRY".equals(status)) {
@@ -284,6 +324,7 @@ class ExecutionStore {
                     WHERE id = :run
                     """).param("now", timestamp(now)).param("run", run).update();
             closeUnfinished(run, now, "CANCELED", "Canceled by the user.");
+            telemetry.transition(run, RunStatus.CANCELED, state.traceparent());
         }
     }
 
@@ -317,10 +358,14 @@ class ExecutionStore {
                     response_status = NULL, output_preview = NULL, detail = NULL, retry_count = 0
                 WHERE run_id = :run AND step_id IN (:steps) AND (status = 'SKIPPED' OR (step_id = :failed AND status = 'FAILED'))
                 """).param("run", run).param("steps", reset).param("failed", failedStep).update();
-        jdbc.sql("""
-                UPDATE workflow_runs SET status = 'QUEUED', finished_at = NULL, detail = NULL, cancel_requested = false WHERE id = :run
-                """).param("run", run).update();
-        outbox.recordReady(run, Instant.now());
+        try (var trace = telemetry.start("workflow.resume", Context.current(), run)) {
+            jdbc.sql("""
+                    UPDATE workflow_runs SET status = 'QUEUED', finished_at = NULL, detail = NULL, cancel_requested = false,
+                        traceparent = :traceparent WHERE id = :run
+                    """).param("run", run).param("traceparent", trace.traceparent()).update();
+            outbox.recordReady(run, Instant.now());
+            telemetry.transition(run, RunStatus.QUEUED, trace.traceparent());
+        }
     }
 
     WorkflowDefinition definition(String document) {
@@ -346,9 +391,11 @@ class ExecutionStore {
 
     static final class LeaseLost extends RuntimeException {}
 
-    record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition) {}
+    record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition, String traceparent) {}
     record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail, Instant retryAt) {}
-    private record Claim(Job job, boolean interrupted) {}
+    private record Claim(Job job, String previousStatus) {}
+    private record CanceledRun(UUID id, String traceparent) {}
+    private record RunState(String status, String traceparent) {}
     private record Active(Integer version) {}
     private record Schedule(UUID workflow, int version, Instant dueAt, WorkflowDefinition definition) {}
     private record ResumePlan(UUID workflow, RunStatus status, WorkflowDefinition definition) {}

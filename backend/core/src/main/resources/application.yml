@@ -36,6 +36,64 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+logging:
+  structured:
+    format:
+      console: ${FLOWFORGE_LOG_FORMAT:ecs}
+management:
+  server:
+    port: ${FLOWFORGE_MANAGEMENT_PORT:-1}
+    address: ${FLOWFORGE_MANAGEMENT_ADDRESS:127.0.0.1}
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      access: read-only
+      show-details: never
+    prometheus:
+      access: read-only
+  health:
+    rabbit:
+      enabled: ${FLOWFORGE_WORKFLOW_RABBIT_ENABLED:false}
+  observations:
+    enable:
+      "[tasks.scheduled.execution]": false
+      "[spring.security]": false
+  tracing:
+    baggage:
+      enabled: false
+    sampling:
+      probability: ${FLOWFORGE_TRACE_SAMPLE_RATE:0.1}
+    export:
+      enabled: ${FLOWFORGE_TRACE_EXPORT_ENABLED:false}
+    propagation:
+      consume: w3c
+      produce: w3c
+  logging:
+    export:
+      enabled: false
+  otlp:
+    metrics:
+      export:
+        enabled: false
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${FLOWFORGE_TRACE_OTLP_ENDPOINT:http://127.0.0.1:4318/v1/traces}
+          connect-timeout: 2s
+          timeout: 3s
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        flowforge.workflow.activity: true
+        flowforge.workflow.worker: true
+        flowforge.workflow.dispatch: true
 flowforge:
   workflow:
     jobs-enabled: ${FLOWFORGE_WORKFLOW_JOBS_ENABLED:true}

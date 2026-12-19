@@ -1,10 +1,16 @@
 package com.flowforgeai.auth;
 
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
+import org.springframework.core.env.Environment;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
@@ -19,6 +25,22 @@ import org.springframework.session.web.http.DefaultCookieSerializer;
 
 @Configuration
 class SecurityConfiguration {
+    @Bean
+    @Order(1)
+    SecurityFilterChain monitoringSecurity(HttpSecurity http, @Value("${management.server.port:-1}") int managementPort,
+                                           @Value("${server.port:8080}") int applicationPort, Environment environment) {
+        http.securityMatcher(EndpointRequest.to("health", "prometheus"))
+                .authorizeHttpRequests(authorize -> authorize.anyRequest().access((authentication, request) -> {
+                    int monitoring = environment.getProperty("local.management.port", Integer.class, managementPort);
+                    int application = environment.getProperty("local.server.port", Integer.class, applicationPort);
+                    return new AuthorizationDecision(monitoring > 0 && monitoring != application
+                            && request.getRequest().getLocalPort() == monitoring);
+                }))
+                .requestCache(cache -> cache.disable())
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
+        return http.build();
+    }
+
     @Bean
     PasswordEncoder passwordEncoder() {
         return new Argon2PasswordEncoder(16, 32, 1, 19 * 1024, 2);

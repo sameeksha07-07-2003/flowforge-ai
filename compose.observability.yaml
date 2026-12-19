@@ -1,0 +1,39 @@
+services:
+  core:
+    environment: &monitoring
+      FLOWFORGE_MANAGEMENT_PORT: "8081"
+      FLOWFORGE_MANAGEMENT_ADDRESS: 0.0.0.0
+      FLOWFORGE_TRACE_EXPORT_ENABLED: "true"
+      FLOWFORGE_TRACE_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+      FLOWFORGE_TRACE_SAMPLE_RATE: ${FLOWFORGE_TRACE_SAMPLE_RATE:-1.0}
+      SPRING_APPLICATION_NAME: flowforge-api
+
+  worker:
+    environment:
+      <<: *monitoring
+      SPRING_APPLICATION_NAME: flowforge-worker
+
+  scheduler:
+    environment:
+      <<: *monitoring
+      SPRING_APPLICATION_NAME: flowforge-scheduler
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=1d
+      - --storage.tsdb.retention.size=512MB
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${FLOWFORGE_PROMETHEUS_PORT:-9090}:9090"
+
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:${FLOWFORGE_JAEGER_PORT:-16686}:16686"
+
+volumes:
+  prometheus-data:

@@ -48,6 +48,7 @@ class WorkflowDispatchOutboxTest {
     @Autowired WorkflowBuilder builder;
     @Autowired ExecutionStore store;
     @Autowired WorkflowDispatchOutbox outbox;
+    @Autowired WorkflowTelemetry telemetry;
     @Autowired TransactionTemplate transactions;
     @Autowired(required = false) ExecutionJobs worker;
     @Autowired(required = false) WorkflowScheduleJobs scheduler;
@@ -126,6 +127,12 @@ class WorkflowDispatchOutboxTest {
         UUID run = jdbc.sql("SELECT id FROM workflow_runs WHERE workflow_id = :id AND invocation = 'SCHEDULED'")
                 .param("id", workflow).query(UUID.class).single();
         assertThat(pending(run)).isEqualTo(1);
+        String stored = jdbc.sql("SELECT traceparent FROM workflow_runs WHERE id = :id")
+                .param("id", run).query(String.class).single();
+        assertThat(stored).matches("00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}");
+        var notification = outbox.claim(now).orElseThrow();
+        assertThat(notification.traceparent()).isEqualTo(stored);
+        assertThat(store.claim(now, run).orElseThrow().traceparent()).isEqualTo(stored);
     }
 
     @Test
@@ -181,7 +188,7 @@ class WorkflowDispatchOutboxTest {
             correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
             return null;
         }).when(rabbit).send(eq(""), eq(WorkflowRabbit.READY_QUEUE), any(Message.class), any(CorrelationData.class));
-        var relay = new WorkflowDispatchRelay(outbox, rabbit);
+        var relay = new WorkflowDispatchRelay(outbox, rabbit, telemetry);
 
         relay.publishPending();
         assertThat(pending(run)).isEqualTo(1);
@@ -210,7 +217,7 @@ class WorkflowDispatchOutboxTest {
             }
             return null;
         }).when(rabbit).send(eq(""), eq(WorkflowRabbit.READY_QUEUE), any(Message.class), any(CorrelationData.class));
-        var relay = new WorkflowDispatchRelay(outbox, rabbit);
+        var relay = new WorkflowDispatchRelay(outbox, rabbit, telemetry);
 
         relay.publishPending();
         assertThat(pending(run)).isEqualTo(1);
@@ -229,13 +236,14 @@ class WorkflowDispatchOutboxTest {
         UUID run = store.manual(owner, fixture.workflow());
         var job = store.claim(Instant.now()).orElseThrow();
         assertThat(job.id()).isEqualTo(run);
+        assertThat(job.traceparent()).isNotBlank();
         int attempt = store.beginStep(job, fixture.step(), Instant.now());
         store.finishStep(job, fixture.step(), attempt, ExecutionStore.StepStatus.SUCCEEDED,
                 new HttpActivity.Result(200, "{}", null, false), Instant.now(), null);
         store.finish(job, ExecutionStore.RunStatus.SUCCEEDED, null, Instant.now());
         RabbitTemplate rabbit = mock(RabbitTemplate.class);
 
-        new WorkflowDispatchRelay(outbox, rabbit).publishPending();
+        new WorkflowDispatchRelay(outbox, rabbit, telemetry).publishPending();
 
         assertThat(pending(run)).isZero();
         verifyNoInteractions(rabbit);
@@ -262,6 +270,7 @@ class WorkflowDispatchOutboxTest {
         assertThat(outbox.complete(original)).isTrue();
         var job = store.claim(Instant.now()).orElseThrow();
         assertThat(job.id()).isEqualTo(run);
+        assertThat(job.traceparent()).isEqualTo(original.traceparent()).isNotBlank();
         int attempt = store.beginStep(job, fixture.step(), Instant.now());
         store.finishStep(job, fixture.step(), attempt, ExecutionStore.StepStatus.FAILED,
                 new HttpActivity.Result(404, null, "API returned HTTP 404.", false), Instant.now(), null);
@@ -272,6 +281,8 @@ class WorkflowDispatchOutboxTest {
         var resumed = outbox.claim(Instant.now()).orElseThrow();
         assertThat(resumed.runId()).isEqualTo(run);
         assertThat(resumed.id()).isNotEqualTo(original.id());
+        assertThat(resumed.traceparent()).isNotBlank().isNotEqualTo(original.traceparent());
+        assertThat(store.claim(Instant.now(), run).orElseThrow().traceparent()).isEqualTo(resumed.traceparent());
         assertThat(store.progress(run)).singleElement().satisfies(step -> {
             assertThat(step.attempts()).isEqualTo(1);
             assertThat(step.status()).isEqualTo(ExecutionStore.StepStatus.PENDING);

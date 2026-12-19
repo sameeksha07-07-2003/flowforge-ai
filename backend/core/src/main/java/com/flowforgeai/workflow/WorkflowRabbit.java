@@ -57,8 +57,8 @@ class WorkflowRabbit {
 
     @Bean
     @ConditionalOnProperty(name = "flowforge.workflow.outbox-publisher-enabled", havingValue = "true", matchIfMissing = true)
-    WorkflowDispatchRelay workflowDispatchRelay(WorkflowDispatchOutbox outbox, RabbitTemplate rabbit) {
-        return new WorkflowDispatchRelay(outbox, rabbit);
+    WorkflowDispatchRelay workflowDispatchRelay(WorkflowDispatchOutbox outbox, RabbitTemplate rabbit, WorkflowTelemetry telemetry) {
+        return new WorkflowDispatchRelay(outbox, rabbit, telemetry);
     }
 
     @Bean(autowireCandidate = false)

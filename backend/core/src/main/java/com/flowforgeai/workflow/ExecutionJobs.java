@@ -1,6 +1,7 @@
 package com.flowforgeai.workflow;
 
 import java.time.Instant;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -21,6 +22,7 @@ import com.flowforgeai.workflow.ExecutionStore.Progress;
 import com.flowforgeai.workflow.ExecutionStore.RunStatus;
 import com.flowforgeai.workflow.ExecutionStore.StepStatus;
 import com.flowforgeai.workflow.HttpActivity.Result;
+import io.opentelemetry.context.Context;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -36,12 +38,13 @@ class ExecutionJobs {
     private final WorkflowAiActivities ai;
     private final WorkflowDataActivities data;
     private final WorkflowConnections connections;
+    private final WorkflowTelemetry telemetry;
     private final long retrySeconds;
     private final ReentrantLock runSlot = new ReentrantLock(true);
     private volatile LeaseRenewal activeLease;
 
     ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowAiActivities ai, WorkflowDataActivities data,
-                  WorkflowConnections connections,
+                  WorkflowConnections connections, WorkflowTelemetry telemetry,
                   @Value("${flowforge.workflow.retry-delay-seconds:5}") long retrySeconds) {
         this.store = store;
         this.http = http;
@@ -49,6 +52,7 @@ class ExecutionJobs {
         this.ai = ai;
         this.data = data;
         this.connections = connections;
+        this.telemetry = telemetry;
         this.retrySeconds = Math.max(1, retrySeconds);
     }
 
@@ -73,7 +77,7 @@ class ExecutionJobs {
         try {
             Instant now = Instant.now();
             var job = runId == null ? store.claim(now) : store.claim(now, runId);
-            job.ifPresent(this::execute);
+            job.ifPresent(claimed -> execute(claimed, runId == null ? "DATABASE" : "RABBITMQ"));
         } finally {
             runSlot.unlock();
         }
@@ -86,24 +90,38 @@ class ExecutionJobs {
         if (active != null && now.isBefore(active.deadline())) store.renewLease(active.job(), now);
     }
 
-    private void execute(Job job) {
+    private void execute(Job job, String source) {
         activeLease = new LeaseRenewal(job, Instant.now().plusSeconds(90));
-        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            run(job, workers);
-        } catch (LeaseLost ignored) {
-            // An expired worker must leave all further updates to the new lease holder.
-        } catch (RuntimeException failure) {
-            try {
-                store.fail(job, "An internal error stopped the execution.", Instant.now());
+        long started = System.nanoTime();
+        try (var trace = telemetry.start("workflow.execute", WorkflowTelemetry.restored(job.traceparent()), job.id())) {
+            trace.source(source);
+            String outcome;
+            boolean failed;
+            try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+                RunStatus status = run(job, workers);
+                outcome = status.name();
+                failed = status == RunStatus.FAILED;
             } catch (LeaseLost ignored) {
-                // The lease expired before the error could be recorded.
+                // An expired worker must leave all further updates to the new lease holder.
+                outcome = "LEASE_LOST";
+                failed = true;
+            } catch (RuntimeException failure) {
+                outcome = "INTERNAL_ERROR";
+                failed = true;
+                try {
+                    store.fail(job, "An internal error stopped the execution.", Instant.now());
+                } catch (LeaseLost ignored) {
+                    outcome = "LEASE_LOST";
+                }
             }
+            trace.outcome(outcome, failed);
+            telemetry.worker(outcome, Duration.ofNanos(System.nanoTime() - started));
         } finally {
             activeLease = null;
         }
     }
 
-    private void run(Job job, ExecutorService workers) {
+    private RunStatus run(Job job, ExecutorService workers) {
         var progress = new HashMap<UUID, Progress>();
         store.progress(job.id()).forEach(step -> progress.put(step.id(), step));
         var routes = new WorkflowRoutes(job.definition());
@@ -111,7 +129,7 @@ class ExecutionJobs {
         remaining.removeIf(step -> terminal(progress.get(step.id())));
 
         while (!remaining.isEmpty()) {
-            if (cancelIfRequested(job)) return;
+            if (cancelIfRequested(job)) return RunStatus.CANCELED;
             Instant now = Instant.now();
             var ready = remaining.stream().filter(step -> routes.incoming(step.id())
                     .keySet().stream().allMatch(parent -> terminal(progress.get(parent))))
@@ -119,9 +137,12 @@ class ExecutionJobs {
             if (ready.isEmpty()) {
                 var nextRetry = progress.values().stream().filter(step -> step.status() == StepStatus.WAITING_RETRY)
                         .map(Progress::retryAt).min(Instant::compareTo);
-                if (nextRetry.isPresent()) store.waitForRetry(job, nextRetry.get(), now);
-                else store.finish(job, RunStatus.FAILED, "The workflow graph could not be resolved.", now);
-                return;
+                if (nextRetry.isPresent()) {
+                    store.waitForRetry(job, nextRetry.get(), now);
+                    return RunStatus.WAITING_RETRY;
+                }
+                store.finish(job, RunStatus.FAILED, "The workflow graph could not be resolved.", now);
+                return RunStatus.FAILED;
             }
             var first = ready.getFirst();
             var batch = ExecutionStore.safeToRepeat(first)
@@ -130,15 +151,18 @@ class ExecutionJobs {
             runBatch(job, batch, routes, progress, workers);
             remaining.removeIf(step -> terminal(progress.get(step.id())));
         }
-        if (cancelIfRequested(job)) return;
+        if (cancelIfRequested(job)) return RunStatus.CANCELED;
         boolean failed = progress.values().stream().anyMatch(step -> step.status() == StepStatus.FAILED);
-        store.finish(job, failed ? RunStatus.FAILED : RunStatus.SUCCEEDED,
+        RunStatus status = failed ? RunStatus.FAILED : RunStatus.SUCCEEDED;
+        store.finish(job, status,
                 failed ? "At least one activity failed." : null, Instant.now());
+        return status;
     }
 
     private void runBatch(Job job, List<WorkflowDefinition.Node> batch, WorkflowRoutes routes,
                           Map<UUID, Progress> progress, ExecutorService workers) {
         var previous = Map.copyOf(progress);
+        Context traceParent = Context.current();
         var work = new ArrayList<Callable<Progress>>();
         for (var step : batch) {
             var incoming = routes.incoming(step.id());
@@ -148,7 +172,25 @@ class ExecutionJobs {
                     && selectedParents.stream().allMatch(parent -> incoming.get(parent).stream()
                     .anyMatch(edge -> WorkflowRoutes.matches(previous.get(parent), edge.outcome())));
             if (runStep) {
-                work.add(() -> runStep(job, step, selectedParents, previous));
+                work.add(() -> {
+                    try (var trace = telemetry.start("workflow.activity", traceParent, job.id())) {
+                        trace.activity(step.id(), step.type());
+                        long started = System.nanoTime();
+                        try {
+                            Progress result = runStep(job, step, selectedParents, previous);
+                            if (result == null) {
+                                trace.outcome("INTERRUPTED", false);
+                            } else {
+                                trace.outcome(result.status().name(), result.status() != StepStatus.SUCCEEDED);
+                                telemetry.step(step.type(), result.status(), Duration.ofNanos(System.nanoTime() - started));
+                            }
+                            return result;
+                        } catch (RuntimeException failure) {
+                            trace.outcome("INTERRUPTED", true);
+                            throw failure;
+                        }
+                    }
+                });
             } else {
                 store.skipStep(job, step.id(), Instant.now());
                 progress.put(step.id(), new Progress(step.id(), StepStatus.SKIPPED, 0, 0, null, null, null));

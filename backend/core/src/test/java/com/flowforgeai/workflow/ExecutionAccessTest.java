@@ -19,10 +19,17 @@ import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.opentelemetry.context.Context;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.sdk.trace.ReadWriteSpan;
+import io.opentelemetry.sdk.trace.ReadableSpan;
+import io.opentelemetry.sdk.trace.SpanProcessor;
+import io.opentelemetry.sdk.trace.data.SpanData;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -31,6 +38,7 @@ import org.springframework.boot.restclient.RestClientCustomizer;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpHeaders;
@@ -57,7 +65,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
         "flowforge.workflow.ai-summary-provider=openai",
         "flowforge.workflow.openai-key=test-openai", "flowforge.workflow.openai-model=test-summary-model",
         "flowforge.workflow.resend-key=", "flowforge.workflow.resend-fallback-key=test-resend",
-        "flowforge.workflow.email-from=workflow@example.com"
+        "flowforge.workflow.email-from=workflow@example.com",
+        "management.server.port=0", "management.tracing.sampling.probability=1.0"
 })
 class ExecutionAccessTest {
     private static final JsonMapper JSON = new JsonMapper();
@@ -84,10 +93,12 @@ class ExecutionAccessTest {
             ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"},{"from":1,"to":2,"outcome":"SUCCESS"},{"from":2,"to":3,"outcome":"SUCCESS"}]}
             """;
     @LocalServerPort int port;
+    @LocalManagementPort int managementPort;
     @Autowired JdbcClient jdbc;
     @Autowired ExecutionStore store;
     @Autowired AtomicBoolean providerRecovered;
     @Autowired BlockingQueue<ProviderRequest> providerRequests;
+    @Autowired RecordingSpans spans;
 
     @BeforeEach
     void clearRateLimits() {
@@ -99,6 +110,51 @@ class ExecutionAccessTest {
         registry.add("spring.datasource.url", () -> System.getenv("FLOWFORGE_TEST_DB_URL"));
         registry.add("spring.datasource.username", () -> System.getenv("FLOWFORGE_TEST_DB_USER"));
         registry.add("spring.datasource.password", () -> System.getenv("FLOWFORGE_TEST_DB_PASSWORD"));
+    }
+
+    @Test
+    void tracesManualRunAcrossWorkerThreadsAndExposesMetricsOnlyOnManagementPort() throws Exception {
+        var owner = authenticated("Trace Test Owner");
+        String resource = "/api/workflows/" + owner.json("POST", "/api/workflows",
+                Map.of("name", "Trace Test"), 201).path("id").asText();
+        UUID step = UUID.randomUUID();
+        owner.json("PUT", resource + "/draft", Map.of("revision", 0, "definition",
+                Map.of("nodes", List.of(apiStep(step, "Fetch", FIRST_POST, 24, 24)), "edges", List.of())), 200);
+        owner.json("POST", resource + "/activate", Map.of("revision", 1), 200);
+        var response = owner.request("POST", resource + "/run?secret=trace-test-secret", null, null);
+        assertThat(response.statusCode()).isEqualTo(202);
+        assertThat(response.headers().firstValue("X-Request-Id")).isPresent();
+        String run = JSON.readTree(response.body()).path("runId").asText();
+        await(owner, run, "SUCCEEDED");
+        String stored = jdbc.sql("SELECT traceparent FROM workflow_runs WHERE id = :id")
+                .param("id", UUID.fromString(run)).query(String.class).single();
+        assertThat(stored).matches("00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}");
+        String traceId = stored.split("-")[1];
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (spans.forTrace(traceId).stream().noneMatch(span -> span.getName().equals("workflow.execute"))
+                && System.nanoTime() < deadline) Thread.sleep(20);
+        var recorded = spans.forTrace(traceId);
+        var enqueue = recorded.stream().filter(span -> span.getName().equals("workflow.enqueue.manual")).findFirst().orElseThrow();
+        var worker = recorded.stream().filter(span -> span.getName().equals("workflow.execute")).findFirst().orElseThrow();
+        var activity = recorded.stream().filter(span -> span.getName().equals("workflow.activity")).findFirst().orElseThrow();
+        assertThat(worker.getParentSpanId()).isEqualTo(enqueue.getSpanId());
+        assertThat(worker.getAttributes().get(AttributeKey.stringKey("flowforge.claim.source"))).isEqualTo("DATABASE");
+        assertThat(activity.getParentSpanId()).isEqualTo(worker.getSpanId());
+        assertThat(recorded).anyMatch(span -> span.getSpanId().equals(enqueue.getParentSpanId())
+                && span.getKind() == io.opentelemetry.api.trace.SpanKind.SERVER);
+        assertThat(recorded.toString()).doesNotContain("trace-test-secret");
+
+        var client = HttpClient.newHttpClient();
+        var scrape = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + managementPort
+                + "/actuator/prometheus")).GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(scrape.statusCode()).isEqualTo(200);
+        assertThat(scrape.body()).contains("flowforge_workflow_activity_seconds_count", "flowforge_workflow_transitions_total")
+                .doesNotContain(run, traceId, "trace-test-secret");
+        var publicScrape = owner.request("GET", "/actuator/prometheus", null, null);
+        assertThat(publicScrape.statusCode()).isIn(401, 403, 404);
+        var hidden = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + managementPort
+                + "/actuator/env")).GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(hidden.statusCode()).isIn(401, 403, 404);
     }
 
     @Test
@@ -450,7 +506,7 @@ class ExecutionAccessTest {
                 INSERT INTO workflow_runs (id, workflow_id, version, invocation, status, created_at, started_at, lease_until, lease_token)
                 VALUES (:run, :workflow, 1, 'MANUAL', 'RUNNING', now(), now(), now() + interval '2 minutes', :token)
                 """).param("run", run).param("workflow", workflow).param("token", token).update();
-        return new ExecutionStore.Job(run, token, null, null);
+        return new ExecutionStore.Job(run, token, null, null, null);
     }
 
     private void seedAttempt(UUID run, UUID step, String status, String output) {
@@ -785,8 +841,22 @@ class ExecutionAccessTest {
 
     private record ProviderRequest(URI uri, String authorization, String idempotencyKey, JsonNode body) {}
 
+    static class RecordingSpans implements SpanProcessor {
+        private final List<SpanData> completed = new CopyOnWriteArrayList<>();
+
+        List<SpanData> forTrace(String traceId) {
+            return completed.stream().filter(span -> span.getTraceId().equals(traceId)).toList();
+        }
+
+        @Override public void onStart(Context parent, ReadWriteSpan span) {}
+        @Override public boolean isStartRequired() { return false; }
+        @Override public void onEnd(ReadableSpan span) { completed.add(span.toSpanData()); }
+        @Override public boolean isEndRequired() { return true; }
+    }
+
     @TestConfiguration(proxyBeanMethods = false)
     static class StubApi {
+        @Bean RecordingSpans recordingSpans() { return new RecordingSpans(); }
         @Bean AtomicBoolean providerRecovered() { return new AtomicBoolean(); }
         @Bean BlockingQueue<ProviderRequest> providerRequests() { return new LinkedBlockingQueue<>(); }
         @Bean RestClientCustomizer simulatedProviders(BlockingQueue<ProviderRequest> requests) {

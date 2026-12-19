@@ -38,7 +38,7 @@ class WorkflowDispatchOutbox {
         UUID token = UUID.randomUUID();
         return jdbc.sql("""
                 WITH candidate AS (
-                    SELECT o.id, r.status FROM workflow_dispatch_outbox o
+                    SELECT o.id, r.status, r.traceparent FROM workflow_dispatch_outbox o
                     JOIN workflow_runs r ON r.id = o.run_id
                     WHERE o.available_at <= :now AND (o.lease_until IS NULL OR o.lease_until <= :now)
                     ORDER BY o.available_at, o.created_at, o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
@@ -46,10 +46,11 @@ class WorkflowDispatchOutbox {
                 UPDATE workflow_dispatch_outbox o SET lease_token = :token, lease_until = :lease,
                     attempts = o.attempts + 1
                 FROM candidate WHERE o.id = candidate.id
-                RETURNING o.id, o.run_id, o.attempts, candidate.status
+                RETURNING o.id, o.run_id, o.attempts, candidate.status, candidate.traceparent
                 """).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS)))
                 .param("token", token).query((rs, row) -> new Notification(rs.getObject("id", UUID.class),
-                        rs.getObject("run_id", UUID.class), token, rs.getInt("attempts"), "QUEUED".equals(rs.getString("status"))))
+                        rs.getObject("run_id", UUID.class), token, rs.getInt("attempts"), "QUEUED".equals(rs.getString("status")),
+                        rs.getString("traceparent")))
                 .optional();
     }
 
@@ -67,5 +68,5 @@ class WorkflowDispatchOutbox {
                 .param("token", notification.token()).update();
     }
 
-    record Notification(UUID id, UUID runId, UUID token, int attempts, boolean queued) {}
+    record Notification(UUID id, UUID runId, UUID token, int attempts, boolean queued, String traceparent) {}
 }
