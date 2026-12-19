@@ -4,6 +4,7 @@ import type { ApiIssue } from '../../auth/api'
 import { activityLabels, type Definition, type Edge, type Outcome, type Step, type StepConfig, outcomeLabel, outcomes, stepName, stepOutcomes } from './builderApi'
 import { activityIcons } from './activityIcons'
 import { ConditionFields, MappingFields } from './DataStepFields'
+import { ClassificationFields, ExtractionFields } from './AiStepFields'
 import { type SavedConnection, connectionsApi } from '../connections/connectionsApi'
 
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']
@@ -83,12 +84,16 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
       </>}
       {step.type === 'DATA_PROCESS' && <MappingFields mappings={step.config.mappings ?? []} issue={issue}
         onChange={mappings => onUpdate({ ...step.config, mappings })} />}
-      {step.type === 'CONDITION' && <ConditionFields rule={step.config.rule} issue={issue}
+      {step.type === 'CONDITION' && <ConditionFields rule={step.config.rule} issue={issue} source={sourceNodes.find(node => node.id === step.config.sourceStepId)}
         onChange={rule => onUpdate({ ...step.config, rule })} />}
-      {step.type === 'AI_SUMMARY' && <>
-        <label htmlFor="builder-summary-instructions">Summary instructions (optional)</label>
-        <textarea id="builder-summary-instructions" rows={3} maxLength={1200} value={step.config.instructions ?? ''}
-          placeholder="Summarize the key results for a manager."
+      {step.type === 'AI_EXTRACT' && <ExtractionFields fields={step.config.extractionFields ?? []} issue={issue}
+        onChange={extractionFields => onUpdate({ ...step.config, extractionFields })} />}
+      {step.type === 'AI_CLASSIFY' && <ClassificationFields categories={step.config.categories ?? []} issue={issue}
+        onChange={categories => onUpdate({ ...step.config, categories })} />}
+      {(step.type === 'AI_SUMMARY' || step.type === 'AI_EXTRACT' || step.type === 'AI_CLASSIFY') && <>
+        <label htmlFor={step.type === 'AI_SUMMARY' ? 'builder-summary-instructions' : 'builder-ai-instructions'}>{step.type === 'AI_SUMMARY' ? 'Summary' : step.type === 'AI_EXTRACT' ? 'Extraction' : 'Classification'} instructions (optional)</label>
+        <textarea id={step.type === 'AI_SUMMARY' ? 'builder-summary-instructions' : 'builder-ai-instructions'} rows={3} maxLength={1200} value={step.config.instructions ?? ''}
+          placeholder={step.type === 'AI_SUMMARY' ? 'Summarize the key results for a manager.' : step.type === 'AI_EXTRACT' ? 'Extract information from the source only.' : 'Use the category that best matches the source.'}
           onChange={event => onUpdate({ ...step.config, instructions: event.target.value })} />
       </>}
       {step.type === 'SEND_EMAIL' && <>

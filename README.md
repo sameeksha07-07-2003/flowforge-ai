@@ -90,13 +90,32 @@ Connect `API Call → Data Process → Condition` to filter and route a JSON res
 - **Condition** compares a field such as `/authorId` with a number, text, or Boolean value. Numbers also support greater-than and less-than comparisons. A valid result takes the matching **True** or **False** path. Missing fields and values of the wrong type fail the step. Run Details shows the saved result or error.
 - To join both paths, connect them to the same step. It runs once after the selected predecessors meet their required outcomes. If the shared step needs source output, connect an earlier step whose output is available on both routes.
 
+### Structured AI and conditional routing
+
+AI Extract and AI Classify use the configured OpenAI, local Ollama, or Cloudflare Workers AI provider. They request JSON using a schema generated from the approved workflow version. Every result is checked on the backend before it is recorded as successful. Missing keys, unexpected fields, invalid data types, duplicate JSON keys, and category labels outside the configured list fail the activity and take its Failure route if one is connected. The original provider's invalid output is excluded from the saved result. Structured AI activities are executed individually and interrupted calls follow the existing Needs Review recovery behavior.
+
+- **AI Extract** returns one JSON object with one to ten named fields. Choose Text, Number, or Boolean for each field and optionally describe it. The model returns `null` for unavailable information. The backend requires every configured key and validates the actual JSON data type. Use field names such as `post_id` and `amount`.
+- **AI Classify** selects one of two to ten configured categories based on the source and their descriptions. The result has the form `{"label":"first"}`. The model selects the category and the backend enforces the configured label list.
+- **Condition** can consume either structured result. The field selector shows the fields from AI Extract or `/label` from AI Classify, and class labels appear in the comparison dropdown. The True and False paths use the saved, validated JSON result. A `null` extraction value fails a typed comparison with a clear activity error.
+
+To test the full flow, create `API Call → AI Extract → AI Classify → Condition` with Success connections. Use the following settings.
+
+| Activity | Configuration |
+|---|---|
+| API Call | GET `https://jsonplaceholder.typicode.com/posts/1` |
+| AI Extract | Source API Call, field `post_id` of type Number, description `Post ID` |
+| AI Classify | Source AI Extract, categories `first` (post ID 1) and `other` (all other post IDs) |
+| Condition | Source AI Classify, field `/label`, Text, Equals, `first` |
+
+Connect activities to the True and False arrows, save and validate the draft, activate it, and run it. Run Details shows the extraction JSON, classification label, and selected branch. Structured AI consumes complete saved source output of at most 8,192 characters, and its structured output has the same size limit. It uses the existing provider configuration, including the default Cloudflare JSON Mode model or the local Ollama `/api/chat` endpoint.
+
 ## Dashboard
 
 The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
 
 ## Create with AI
 
-On **My Workflows**, choose **Create with AI** and describe the steps and branches you want. The configured OpenAI or Ollama model proposes a graph with a Manual trigger. FlowForge checks the graph and opens the saved draft in the Builder. Review the URLs, recipients, and conditions and fill in missing details. Use the normal validation and activation controls when you’re ready to run it.
+On **My Workflows**, choose **Create with AI** and describe the steps and branches you want. The configured AI provider proposes a graph with a Manual trigger, including structured AI activities when requested. FlowForge checks the graph and opens the saved draft in the Builder. Review the URLs, recipients, extracted fields, categories, and conditions and fill in missing details. Use the normal validation and activation controls when you’re ready to run it.
 
 ## Saved connections
 
@@ -136,7 +155,7 @@ Open the pull request's **Checks** tab or the repository's **Actions** tab to se
 2. Open [FlowForge](http://localhost:8088/login). Check [application health](http://localhost:8088/api/health) for `UP`. The deployment has its own PostgreSQL volume. You can sign up with a new test account and demo the API Call, Data Process, and Condition steps. Set any live provider credentials in `.env.deploy` if you want to test AI Summary or Send Email.
 3. Stop the demo with `docker compose --env-file .env.deploy -f compose.deploy.yaml down`. This keeps the deployment database volume for the next start.
 
-To use Ollama for **AI Summary** and **Create with AI** on the Docker host, set `FLOWFORGE_AI_SUMMARY_PROVIDER=ollama` in `.env.deploy`. Start the optional Ollama container and download the model once. Use the same model name for the pull and `FLOWFORGE_OLLAMA_MODEL`.
+To use Ollama for **AI Summary**, **AI Extract**, **AI Classify**, and **Create with AI** on the Docker host, set `FLOWFORGE_AI_SUMMARY_PROVIDER=ollama` in `.env.deploy`. Start the optional Ollama container and download the model once. Use the same model name for the pull and `FLOWFORGE_OLLAMA_MODEL`.
 
 ```sh
 docker compose --env-file .env.deploy -f compose.deploy.yaml --profile ollama up -d --build
@@ -183,7 +202,7 @@ For a public Linux host with Docker Compose, point your domain at the server and
 3. In Render, create a [Blueprint](https://render.com/docs/infrastructure-as-code) from `render.yaml`. It provisions one Free Docker web service. Enter `FLOWFORGE_DB_URL` as `jdbc:postgresql://NEON_HOST/DATABASE?sslmode=require&channelBinding=require` and fill in `POSTGRES_USER` and `POSTGRES_PASSWORD` separately. Use the frontend's HTTPS origin without a trailing slash as `FLOWFORGE_PUBLIC_ORIGIN`. Set `FLOWFORGE_TERMS_URL` and `FLOWFORGE_PRIVACY_URL` to that origin with `/terms` and `/privacy` appended. Open `/api/health` on the Render URL and look for `UP`.
 4. In Vercel, set `FLOWFORGE_BACKEND_ORIGIN` to the public Render URL and redeploy. `frontend/vercel.mjs` forwards API and sign-in requests to Render, and direct page links open the React app. Verify `/api/health` through the Vercel URL, then sign up with a fresh demo account and use **Run Now** in a workflow.
 
-To enable hosted AI Summary and Create with AI, add `FLOWFORGE_AI_SUMMARY_PROVIDER=cloudflare`, `FLOWFORGE_CLOUDFLARE_ACCOUNT_ID`, and a scoped `FLOWFORGE_CLOUDFLARE_AI_TOKEN` in Render. Create the token in the [Workers AI dashboard](https://developers.cloudflare.com/workers-ai/get-started/rest-api/). The default model is `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Keep the account on Workers Free to stay within its free inference allowance.
+To enable hosted AI Summary, AI Extract, AI Classify, and Create with AI, add `FLOWFORGE_AI_SUMMARY_PROVIDER=cloudflare`, `FLOWFORGE_CLOUDFLARE_ACCOUNT_ID`, and a scoped `FLOWFORGE_CLOUDFLARE_AI_TOKEN` in Render. Create the token in the [Workers AI dashboard](https://developers.cloudflare.com/workers-ai/get-started/rest-api/). The default model is `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, which supports JSON Mode. Keep the account on Workers Free to stay within its free inference allowance.
 
 For hosted RabbitMQ, choose a broker that supports RabbitMQ 4.3 or newer and quorum queues, for example a compatible [CloudAMQP plan](https://www.cloudamqp.com/plans/). Save its `amqps://` URL as `SPRING_RABBITMQ_ADDRESSES` in Render and set `FLOWFORGE_WORKFLOW_RABBIT_ENABLED=true`. The worker runs in the same Render service. When Render sleeps, scheduled runs wait until the service wakes. Use the Docker deployment on an always-running host for a separate worker and schedules that must run on time.
 

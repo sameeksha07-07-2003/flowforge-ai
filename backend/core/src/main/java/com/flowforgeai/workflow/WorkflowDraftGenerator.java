@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
+import com.flowforgeai.workflow.WorkflowDefinition.Category;
+import com.flowforgeai.workflow.WorkflowDefinition.ExtractionField;
 import com.flowforgeai.workflow.WorkflowDefinition.FieldMapping;
 import jakarta.validation.Valid;
 import jakarta.validation.Validator;
@@ -29,6 +31,10 @@ class WorkflowDraftGenerator {
             TRUE or FALSE for Condition outcomes. Use -1 for sourceIndex when there is no source. A source must also
             have a direct non-failure edge into the receiving step. Use JSON Pointer paths such as /userId for fields.
             Only use URLs and recipients provided in the request. Leave missing values empty for the user to fill in.
+            Use AI_EXTRACT for typed fields; configure extractionFields with name, valueType (TEXT, NUMBER, BOOLEAN),
+            and description. Use AI_CLASSIFY for categories; configure categories with label and description.
+            To route classification results connect a Condition with sourceIndex pointing to AI_CLASSIFY,
+            path /label, valueType TEXT, and an exact category label. AI Extract fields use paths like /amount.
             For irrelevant fields use empty strings, empty arrays, false, or a null rule. Never include credentials.
             Return only the requested JSON object. The user will review the draft before activation.
             """;
@@ -76,7 +82,8 @@ class WorkflowDraftGenerator {
             int source = step.sourceIndex();
             if (source < -1 || source >= index) throw invalidDraft();
             var config = new WorkflowDefinition.ActivityConfig(step.name(), step.method(), step.url(), source == -1 ? null : ids.get(source),
-                    step.instructions(), step.recipient(), step.subject(), step.message(), step.includeFailureDetails(), step.mappings(), step.rule(), null);
+                    step.instructions(), step.recipient(), step.subject(), step.message(), step.includeFailureDetails(), step.mappings(), step.rule(), null,
+                    step.extractionFields(), step.categories());
             nodes.add(new WorkflowDefinition.Node(ids.get(index), step.type(), 48 + index % 4 * 250, 36 + index / 4 * 155, config));
         }
         var edges = new ArrayList<WorkflowDefinition.Edge>();
@@ -104,6 +111,8 @@ class WorkflowDraftGenerator {
     private record ProposedStep(@NotBlank String type, @NotBlank String name, String method, String url,
                                 @NotNull Integer sourceIndex, String instructions, String recipient, String subject, String message,
                                 Boolean includeFailureDetails, List<@NotNull @Valid FieldMapping> mappings,
-                                @Valid WorkflowDefinition.ConditionRule rule) {}
+                                @Valid WorkflowDefinition.ConditionRule rule,
+                                @Size(max = WorkflowDefinition.MAX_AI_FIELDS) List<@NotNull @Valid ExtractionField> extractionFields,
+                                @Size(max = WorkflowDefinition.MAX_AI_FIELDS) List<@NotNull @Valid Category> categories) {}
     private record ProposedEdge(@NotNull Integer from, @NotNull Integer to, @NotNull WorkflowDefinition.Outcome outcome) {}
 }

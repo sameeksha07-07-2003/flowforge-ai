@@ -10,9 +10,9 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["type", "name", "method", "url", "sourceIndex", "instructions", "recipient", "subject", "message", "includeFailureDetails", "mappings", "rule"],
+        "required": ["type", "name", "method", "url", "sourceIndex", "instructions", "recipient", "subject", "message", "includeFailureDetails", "mappings", "rule", "extractionFields", "categories"],
         "properties": {
-          "type": {"type": "string", "enum": ["API_CALL", "DATA_PROCESS", "CONDITION", "AI_SUMMARY", "SEND_EMAIL"]},
+          "type": {"type": "string", "enum": ["API_CALL", "DATA_PROCESS", "CONDITION", "AI_SUMMARY", "AI_EXTRACT", "AI_CLASSIFY", "SEND_EMAIL"]},
           "name": {"type": "string"},
           "method": {"type": "string", "enum": ["", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
           "url": {"type": "string"},
@@ -29,6 +29,28 @@
               "additionalProperties": false,
               "required": ["path", "name"],
               "properties": {"path": {"type": "string"}, "name": {"type": "string"}}
+            }
+          },
+          "extractionFields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "valueType", "description"],
+              "properties": {
+                "name": {"type": "string"},
+                "valueType": {"type": "string", "enum": ["TEXT", "NUMBER", "BOOLEAN"]},
+                "description": {"type": "string"}
+              }
+            }
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["label", "description"],
+              "properties": {"label": {"type": "string"}, "description": {"type": "string"}}
             }
           },
           "rule": {

@@ -281,7 +281,7 @@ class WorkflowDispatchOutboxTest {
     private Fixture fixture(WorkflowTrigger trigger) {
         UUID workflow = workflows.create(owner, "Outbox integration test", "").id();
         var config = new WorkflowDefinition.ActivityConfig("Fetch fixture", "GET", "https://jsonplaceholder.typicode.com/posts/1",
-                null, null, null, null, null, false, List.of(), null, null);
+                null, null, null, null, null, false, List.of(), null, null, List.of(), List.of());
         var step = new WorkflowDefinition.Node(UUID.randomUUID(), "API_CALL", 24, 24, config);
         builder.save(owner, workflow, 0, new WorkflowDefinition(List.of(step), List.of(), trigger));
         builder.activate(owner, workflow, 1);

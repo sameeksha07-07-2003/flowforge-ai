@@ -111,7 +111,9 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
       slot++
     }
     const step = { id, type, ...location,
-      config: { name: `${activityLabels[type]} ${slot || definition.nodes.length + 1}`, method: type === 'API_CALL' ? 'GET' : '', url: '' } }
+      config: { name: `${activityLabels[type]} ${slot || definition.nodes.length + 1}`, method: type === 'API_CALL' ? 'GET' : '', url: '',
+        ...(type === 'AI_EXTRACT' ? { extractionFields: [{ name: '', valueType: 'TEXT' as const, description: '' }] } : {}),
+        ...(type === 'AI_CLASSIFY' ? { categories: [{ label: '', description: '' }, { label: '', description: '' }] } : {}) } }
     change(current => ({ ...current, nodes: [...current.nodes, step] }))
     setConnecting(null)
     setSelection(id)

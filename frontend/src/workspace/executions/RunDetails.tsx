@@ -160,6 +160,11 @@ function ActivityInputs({ step, nodes }: { step: Step; nodes: Step[] }) {
         ? JSON.stringify(config.rule.value) : config.rule.value}</code></dd></div>
     </>}
     {step.type === 'AI_SUMMARY' && config.instructions && <div><dt>Summary instructions</dt><dd>{config.instructions}</dd></div>}
+    {step.type === 'AI_EXTRACT' && config.extractionFields?.map((field, index) => <div key={index}>
+      <dt>Extraction field</dt><dd><code>{field.name}</code> · {field.valueType.toLowerCase()}{field.description && <> — {field.description}</>}</dd></div>)}
+    {step.type === 'AI_CLASSIFY' && config.categories?.map((category, index) => <div key={index}>
+      <dt>Category</dt><dd>{category.label}{category.description && <> — {category.description}</>}</dd></div>)}
+    {(step.type === 'AI_EXTRACT' || step.type === 'AI_CLASSIFY') && config.instructions && <div><dt>AI instructions</dt><dd>{config.instructions}</dd></div>}
     {step.type === 'SEND_EMAIL' && <>
       <div><dt>Recipient</dt><dd>{config.recipient}</dd></div><div><dt>Subject</dt><dd>{config.subject}</dd></div>
       {config.message && <div><dt>Message</dt><dd>{config.message}</dd></div>}

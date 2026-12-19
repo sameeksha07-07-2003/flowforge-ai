@@ -67,7 +67,7 @@ class WorkflowActivityProviders {
         var issues = new ArrayList<Issue>();
         String summaryIssue = summaryConfigurationIssue();
         for (var node : definition.nodes()) {
-            if ("AI_SUMMARY".equals(node.type()) && summaryIssue != null) {
+            if (WorkflowDefinition.aiActivity(node.type()) && summaryIssue != null) {
                 issues.add(new Issue(node.id(), "provider", summaryIssue));
             }
             if ("SEND_EMAIL".equals(node.type()) && node.config().connectionId() == null && (resendKey.isBlank() || sender.isBlank())) {
@@ -117,24 +117,15 @@ class WorkflowActivityProviders {
         if ("cloudflare".equals(summaryProvider)) return cloudflare.generate(prompt, instructions, localSchema);
         try {
             if (usesOllama()) {
-                var document = summaryClient.post().uri("/api/chat").contentType(MediaType.APPLICATION_JSON)
-                        .body(Map.of("model", summaryModel, "stream", false, "format", localSchema,
-                                "options", Map.of("temperature", 0, "num_predict", 2400),
-                                "messages", List.of(Map.of("role", "system", "content", instructions),
-                                        Map.of("role", "user", "content", "Fetch https://example.com/news and write a short AI summary."),
-                                        Map.of("role", "assistant", "content", DRAFT_EXAMPLE),
-                                        Map.of("role", "user", "content", prompt))))
-                        .retrieve().body(JsonNode.class);
+                var document = ollamaJson(localSchema, 2400, List.of(Map.of("role", "system", "content", instructions),
+                        Map.of("role", "user", "content", "Fetch https://example.com/news and write a short AI summary."),
+                        Map.of("role", "assistant", "content", DRAFT_EXAMPLE), Map.of("role", "user", "content", prompt)));
                 if (document == null || !document.path("done").asBoolean() || "length".equals(document.path("done_reason").asText())) {
                     return unavailable("Ollama did not complete the draft. Try a shorter description.");
                 }
                 return draftOutput(document.path("message").path("content").asText().strip());
             }
-            var format = Map.of("type", "json_schema", "name", "workflow_draft", "strict", true, "schema", schema);
-            var document = summaryClient.post().uri("/v1/responses").headers(headers -> headers.setBearerAuth(openAiKey))
-                    .contentType(MediaType.APPLICATION_JSON).body(Map.of("model", summaryModel, "store", false,
-                            "max_output_tokens", 3000, "instructions", instructions, "input", prompt, "text", Map.of("format", format)))
-                    .retrieve().body(JsonNode.class);
+            var document = openAiJson(prompt, instructions, schema, "workflow_draft", 3000);
             if (document == null || !"completed".equals(document.path("status").asText())) {
                 return unavailable("OpenAI did not complete the draft. Try a shorter description.");
             }
@@ -144,6 +135,61 @@ class WorkflowActivityProviders {
         } catch (RestClientException unavailable) {
             return unavailable(usesOllama() ? "Check that the local Ollama server is running." : "Could not reach OpenAI to generate the draft.");
         }
+    }
+
+    Result generateStructured(String input, String instructions, JsonNode schema, int maxTokens) {
+        String issue = summaryConfigurationIssue();
+        if (issue != null) return unavailable(issue);
+        if ("cloudflare".equals(summaryProvider)) return cloudflare.generate(input, instructions, schema, maxTokens);
+        String provider = usesOllama() ? "Ollama" : "OpenAI";
+        try {
+            String content;
+            if (usesOllama()) {
+                var document = ollamaJson(schema, maxTokens, List.of(
+                        Map.of("role", "system", "content", instructions + "\nOutput schema: " + schema),
+                        Map.of("role", "user", "content", input)));
+                if (document == null || !document.path("done").asBoolean() || "length".equals(document.path("done_reason").asText())) {
+                    return unavailable("Ollama did not complete the structured AI response.");
+                }
+                content = document.path("message").path("content").asText().strip();
+            } else {
+                var document = openAiJson(input, instructions, schema, "workflow_activity", maxTokens);
+                if (document == null || !"completed".equals(document.path("status").asText()) || hasRefusal(document)) {
+                    return unavailable("OpenAI did not complete the structured AI response.");
+                }
+                content = outputText(document);
+            }
+            return content.isEmpty() ? unavailable(provider + " returned no structured AI output.")
+                    : new Result(200, content, null, false);
+        } catch (RestClientResponseException rejected) {
+            return providerFailure(provider, rejected.getStatusCode().value());
+        } catch (RestClientException unavailable) {
+            return unavailable("Could not complete the structured AI request to " + provider + ".");
+        }
+    }
+
+    private JsonNode ollamaJson(JsonNode schema, int maxTokens, List<Map<String, String>> messages) {
+        return summaryClient.post().uri("/api/chat").contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("model", summaryModel, "stream", false, "format", schema,
+                        "options", Map.of("temperature", 0, "num_predict", maxTokens), "messages", messages))
+                .retrieve().body(JsonNode.class);
+    }
+
+    private JsonNode openAiJson(String input, String instructions, JsonNode schema, String name, int maxTokens) {
+        var format = Map.of("type", "json_schema", "name", name, "strict", true, "schema", schema);
+        return summaryClient.post().uri("/v1/responses").headers(headers -> headers.setBearerAuth(openAiKey))
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("model", summaryModel, "store", false,
+                        "max_output_tokens", maxTokens, "instructions", instructions, "input", input, "text", Map.of("format", format)))
+                .retrieve().body(JsonNode.class);
+    }
+
+    private static boolean hasRefusal(JsonNode document) {
+        for (JsonNode item : document.path("output")) {
+            for (JsonNode content : item.path("content")) {
+                if ("refusal".equals(content.path("type").asText())) return true;
+            }
+        }
+        return false;
     }
 
     private static Result draftOutput(String value) {
@@ -170,7 +216,7 @@ class WorkflowActivityProviders {
     private String summaryConfigurationIssue() {
         return switch (summaryProvider) {
             case "openai" -> openAiKey.isBlank() || summaryModel.isBlank()
-                    ? "Configure OpenAI in the server environment to activate AI Summary." : null;
+                    ? "Configure OpenAI in the server environment to activate AI activities." : null;
             case "ollama" -> summaryModel.isBlank() ? "Set FLOWFORGE_OLLAMA_MODEL to a downloaded local Ollama model." : null;
             case "cloudflare" -> cloudflare.configurationIssue();
             default -> "Set FLOWFORGE_AI_SUMMARY_PROVIDER to openai, ollama, or cloudflare.";

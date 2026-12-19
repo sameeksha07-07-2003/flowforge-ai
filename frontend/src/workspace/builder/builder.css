@@ -167,7 +167,7 @@
 .builder-setting-hint { color: var(--workspace-muted); font-size: 11px; }
 .builder-data-fields, .builder-field-mapping { display: grid; gap: 5px; }
 .builder-field-mapping { grid-template-columns: minmax(0, 1fr) auto; padding: 5px 0; border-bottom: 1px solid var(--workspace-line); }
-.builder-field-mapping input, .builder-field-mapping label:not(:first-child) { grid-column: 1 / -1; }
+.builder-field-mapping :is(input, select, textarea), .builder-field-mapping label:not(:first-child) { grid-column: 1 / -1; }
 .builder-field-action { display: inline-flex; align-items: center; justify-self: start; gap: 4px; padding: 4px 7px; border: 1px solid #dfd1f3; border-radius: 6px; color: #6134a5; background: #f6edff; font-size: 12px; }
 .builder-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .builder-setting-check { display: flex; align-items: center; gap: 5px; }

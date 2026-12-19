@@ -70,7 +70,7 @@ class RabbitWorkflowTest {
                 """).param("id", owner).param("email", owner + "@example.com").param("subject", owner.toString()).update();
         UUID workflow = workflows.create(owner, "Rabbit integration test", "").id();
         var config = new WorkflowDefinition.ActivityConfig("Fetch fixture", "GET", "https://jsonplaceholder.typicode.com/posts/1",
-                null, null, null, null, null, false, List.of(), null, null);
+                null, null, null, null, null, false, List.of(), null, null, List.of(), List.of());
         var step = new WorkflowDefinition.Node(UUID.randomUUID(), "API_CALL", 24, 24, config);
         builder.save(owner, workflow, 0, new WorkflowDefinition(List.of(step), List.of(), WorkflowTrigger.MANUAL));
         builder.activate(owner, workflow, 1);

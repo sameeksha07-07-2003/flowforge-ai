@@ -2,6 +2,8 @@ package com.flowforgeai.workflow;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
@@ -14,6 +16,83 @@ import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class WorkflowActivityProvidersTest {
+    @Test
+    void structuredActivitiesUseEachProviderSchemaAndCredentialContract() {
+        var json = new JsonMapper();
+        var schema = json.readTree("""
+                {"type":"object","additionalProperties":false,"required":["label"],
+                 "properties":{"label":{"type":"string","enum":["urgent","routine"]}}}
+                """);
+        String output = "{\"label\":\"urgent\"}";
+        for (String provider : List.of("openai", "ollama", "cloudflare")) {
+            var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
+                var payload = json.readTree(body);
+                String response;
+                switch (provider) {
+                    case "openai" -> {
+                        assertThat(request.getURI()).isEqualTo(URI.create("https://api.openai.com/v1/responses"));
+                        assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer test-openai");
+                        var format = payload.path("text").path("format");
+                        assertThat(format.path("name").asText()).isEqualTo("workflow_activity");
+                        assertThat(format.path("schema")).isEqualTo(schema);
+                        assertThat(format.path("strict").asBoolean()).isTrue();
+                        assertThat(payload.path("store").asBoolean(true)).isFalse();
+                        response = json.writeValueAsString(Map.of("status", "completed", "output", List.of(Map.of("type", "message",
+                                "content", List.of(Map.of("type", "output_text", "text", output))))));
+                    }
+                    case "ollama" -> {
+                        assertThat(request.getURI()).isEqualTo(URI.create("http://127.0.0.1:11434/api/chat"));
+                        assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isNull();
+                        assertThat(payload.path("format")).isEqualTo(schema);
+                        assertThat(payload.path("options").path("temperature").asInt()).isZero();
+                        assertThat(payload.path("messages").get(1).path("content").asText()).isEqualTo("Account blocked");
+                        response = json.writeValueAsString(Map.of("done", true, "message", Map.of("content", output)));
+                    }
+                    default -> {
+                        assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer test-cloudflare");
+                        assertThat(payload.path("response_format").path("json_schema")).isEqualTo(schema);
+                        assertThat(payload.path("max_tokens").asInt()).isEqualTo(800);
+                        response = "{\"success\":true,\"result\":{\"response\":" + output + "}}";
+                    }
+                }
+                var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+                result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                return result;
+            });
+            var cloudflare = new CloudflareWorkflowAi(builder, json, "0123456789abcdef0123456789abcdef", "test-cloudflare",
+                    "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+            var providers = new WorkflowActivityProviders(builder, cloudflare, provider, "test-openai", "test-model", "qwen2.5:1.5b",
+                    "http://127.0.0.1:11434", "", "", "");
+            var result = providers.generateStructured("Account blocked", "Classify the input.", schema, 800);
+            assertThat(result.succeeded()).as(provider).isTrue();
+            assertThat(result.output()).isEqualTo(output);
+        }
+    }
+
+    @Test
+    void refusedOrIncompleteOpenAiOutputAndDuplicateCloudflareFieldsAreRejected() {
+        var json = new JsonMapper();
+        var schema = json.readTree("{\"type\":\"object\"}");
+        for (String response : List.of(
+                "{\"status\":\"incomplete\",\"output\":[]}",
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"Cannot answer\"}]}]}",
+                "{\"success\":true,\"result\":{\"response\":{\"label\":\"urgent\",\"label\":\"routine\"}}}")) {
+            var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
+                var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+                result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                return result;
+            });
+            String provider = response.startsWith("{\"success\"") ? "cloudflare" : "openai";
+            var cloudflare = new CloudflareWorkflowAi(builder, json, "0123456789abcdef0123456789abcdef", "test-cloudflare",
+                    "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+            var providers = new WorkflowActivityProviders(builder, cloudflare, provider, "test-openai", "test-model", "qwen2.5:1.5b",
+                    "http://127.0.0.1:11434", "", "", "");
+            var result = providers.generateStructured("Source", "Classify", schema, 800);
+            assertThat(result.succeeded()).isFalse();
+            assertThat(result.output()).isNull();
+        }
+    }
+
     @Test
     void ollamaGeneratesStructuredDraftsWithoutOpenAiCredentials() {
         var json = new JsonMapper();
@@ -28,7 +107,7 @@ class WorkflowActivityProvidersTest {
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
             return response;
         });
-        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, "", "", ""),
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
                 "ollama", "test-openai-key", "cloud-model", "qwen2.5:1.5b",
                 "http://127.0.0.1:11434", "", "", "");
         var result = providers.generateDraft("Build a draft", "Return a JSON object", json.readTree("{}"),
@@ -54,7 +133,7 @@ class WorkflowActivityProvidersTest {
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
             return response;
         });
-        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, "", "", ""),
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
                 "ollama", "test-openai-key", "cloud-model", "qwen2.5:1.5b",
                 "http://127.0.0.1:11434", "", "", "");
 
@@ -88,7 +167,7 @@ class WorkflowActivityProvidersTest {
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
             return response;
         });
-        var cloudflare = new CloudflareWorkflowAi(builder, account, "test-workers-ai-token", model);
+        var cloudflare = new CloudflareWorkflowAi(builder, json, account, "test-workers-ai-token", model);
         var providers = new WorkflowActivityProviders(builder, cloudflare, "cloudflare", "unused-openai-key",
                 "cloud-model", "local-model", "http://127.0.0.1:11434", "", "", "");
 

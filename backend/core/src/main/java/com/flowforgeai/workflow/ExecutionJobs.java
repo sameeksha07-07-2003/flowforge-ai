@@ -33,18 +33,20 @@ class ExecutionJobs {
     private final ExecutionStore store;
     private final HttpActivity http;
     private final WorkflowActivityProviders providers;
+    private final WorkflowAiActivities ai;
     private final WorkflowDataActivities data;
     private final WorkflowConnections connections;
     private final long retrySeconds;
     private final ReentrantLock runSlot = new ReentrantLock(true);
     private volatile LeaseRenewal activeLease;
 
-    ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowDataActivities data,
+    ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowAiActivities ai, WorkflowDataActivities data,
                   WorkflowConnections connections,
                   @Value("${flowforge.workflow.retry-delay-seconds:5}") long retrySeconds) {
         this.store = store;
         this.http = http;
         this.providers = providers;
+        this.ai = ai;
         this.data = data;
         this.connections = connections;
         this.retrySeconds = Math.max(1, retrySeconds);
@@ -211,6 +213,8 @@ class ExecutionJobs {
             return input == null ? new Result(null, null, "Select a successful source step for AI Summary.", false)
                     : providers.summarize(input, config.instructions());
         }
+        if ("AI_EXTRACT".equals(step.type())) return ai.extract(input, config);
+        if ("AI_CLASSIFY".equals(step.type())) return ai.classify(input, config);
         if ("DATA_PROCESS".equals(step.type())) return data.process(input, config.mappings());
         if ("CONDITION".equals(step.type())) return data.condition(input, config.rule());
         if ("SEND_EMAIL".equals(step.type())) {

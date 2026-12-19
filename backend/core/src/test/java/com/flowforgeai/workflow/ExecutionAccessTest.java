@@ -75,6 +75,14 @@ class ExecutionAccessTest {
               {"type":"AI_SUMMARY","name":"Summarize","instructions":"Write one sentence.","sourceIndex":0}
             ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"}]}
             """;
+    private static final String GENERATED_AI_PLAN = """
+            {"name":"Classify post","description":"Extract and classify a post.","nodes":[
+              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1},
+              {"type":"AI_EXTRACT","name":"Extract","sourceIndex":0,"extractionFields":[{"name":"post_id","valueType":"NUMBER","description":"Post ID"}]},
+              {"type":"AI_CLASSIFY","name":"Classify","sourceIndex":1,"categories":[{"label":"first","description":"Post ID 1"},{"label":"other","description":"Other post IDs"}]},
+              {"type":"CONDITION","name":"Route","sourceIndex":2,"rule":{"path":"/label","operator":"EQ","valueType":"TEXT","value":"first"}}
+            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"},{"from":1,"to":2,"outcome":"SUCCESS"},{"from":2,"to":3,"outcome":"SUCCESS"}]}
+            """;
     @LocalServerPort int port;
     @Autowired JdbcClient jdbc;
     @Autowired ExecutionStore store;
@@ -96,6 +104,81 @@ class ExecutionAccessTest {
     @Test
     void deploymentHealthIsReachableWithoutSigningIn() throws Exception {
         assertThat(new Browser().json("GET", "/api/health", null, 200).path("status").asText()).isEqualTo("UP");
+    }
+
+    @Test
+    void structuredAiActivitiesProduceValidatedOutputsAndSelectBothConditionRoutes() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Structured AI Owner");
+        String resource = "/api/workflows/" + owner.json("POST", "/api/workflows", Map.of("name", "Classify posts"), 201).path("id").asText();
+        UUID source = UUID.randomUUID(), extract = UUID.randomUUID(), classify = UUID.randomUUID(), condition = UUID.randomUUID();
+        UUID yes = UUID.randomUUID(), no = UUID.randomUUID();
+        var fetch = apiStep(source, "Fetch", FIRST_POST, 24, 24);
+        var extractStep = providerStep(extract, "AI_EXTRACT", Map.of("name", "Extract ID", "sourceStepId", source,
+                "extractionFields", List.of(Map.of("name", "post_id", "valueType", "NUMBER", "description", "Post ID"))));
+        var classifier = providerStep(classify, "AI_CLASSIFY", Map.of("name", "Categorize", "sourceStepId", extract,
+                "categories", List.of(Map.of("label", "first", "description", "ID 1"), Map.of("label", "other", "description", "Other IDs"))));
+        var trueBranch = step(yes, "First post", "/yes", 480, 24);
+        var falseBranch = step(no, "Other post", "/no", 480, 144);
+        var edges = List.of(edge(source, extract, "SUCCESS"), edge(extract, classify, "SUCCESS"), edge(classify, condition, "SUCCESS"),
+                edge(condition, yes, "TRUE"), edge(condition, no, "FALSE"));
+        var invalid = owner.json("POST", resource + "/validate", Map.of("nodes",
+                List.of(fetch, extractStep, classifier, classificationRule(condition, classify, "unknown"), trueBranch, falseBranch), "edges", edges), 200);
+        assertThat(invalid.path("issues").toString()).contains("configured category labels");
+        var badConfig = owner.json("POST", resource + "/validate", Map.of("nodes", List.of(fetch,
+                providerStep(extract, "AI_EXTRACT", Map.of("name", "Duplicate", "sourceStepId", source, "extractionFields",
+                        List.of(Map.of("name", "x", "valueType", "NUMBER"), Map.of("name", "x", "valueType", "OTHER")))),
+                providerStep(classify, "AI_CLASSIFY", Map.of("name", "Duplicate categories", "sourceStepId", extract,
+                        "categories", List.of(Map.of("label", "First"), Map.of("label", "first"))))), "edges", edges.subList(0, 2)), 200);
+        assertThat(badConfig.path("issues").toString()).contains("extractionFields.1.name", "extractionFields.1.valueType", "categories.1.label");
+        assertThat(providerRequests).isEmpty();
+
+        for (int revision = 0; revision < 2; revision++) {
+            boolean expected = revision == 0;
+            var definition = Map.of("nodes", List.of(fetch, extractStep, classifier,
+                    classificationRule(condition, classify, expected ? "first" : "other"), trueBranch, falseBranch), "edges", edges);
+            assertThat(owner.json("POST", resource + "/validate", definition, 200).path("valid").asBoolean()).isTrue();
+            var run = saveActivateAndRun(owner, resource, revision, definition, "SUCCEEDED");
+            assertThat(activity(run, extract).path("outputPreview").asText()).isEqualTo("{\"post_id\":1}");
+            assertThat(activity(run, classify).path("outputPreview").asText()).isEqualTo("{\"label\":\"first\"}");
+            assertThat(activity(run, condition).path("outputPreview").asText()).isEqualTo(Boolean.toString(expected));
+            assertThat(activity(run, yes).path("status").asText()).isEqualTo(expected ? "SUCCEEDED" : "SKIPPED");
+            assertThat(activity(run, no).path("status").asText()).isEqualTo(expected ? "SKIPPED" : "SUCCEEDED");
+            var extractionRequest = providerRequests.remove();
+            assertThat(extractionRequest.body().path("input").asText()).isEqualTo(POST_JSON);
+            assertThat(extractionRequest.body().path("text").path("format").path("schema").path("properties").has("post_id")).isTrue();
+            assertThat(providerRequests.remove().body().path("input").asText()).isEqualTo("{\"post_id\":1}");
+            assertThat(providerRequests).isEmpty();
+        }
+    }
+
+    @Test
+    void malformedStructuredAiOutputFollowsFailurePathWithoutRetryOrLeakingOutput() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Invalid AI Output Owner");
+        String resource = "/api/workflows/" + owner.json("POST", "/api/workflows", Map.of("name", "Invalid output"), 201).path("id").asText();
+        UUID source = UUID.randomUUID(), extract = UUID.randomUUID(), success = UUID.randomUUID(), failed = UUID.randomUUID();
+        var definition = Map.of("nodes", List.of(apiStep(source, "Fetch", FIRST_POST, 24, 24),
+                providerStep(extract, "AI_EXTRACT", Map.of("name", "Extract", "sourceStepId", source,
+                        "instructions", "Simulate invalid output", "extractionFields", List.of(Map.of("name", "post_id", "valueType", "NUMBER")))),
+                step(success, "Valid output", "/valid", 480, 24), step(failed, "Invalid output", "/invalid", 480, 144)),
+                "edges", List.of(edge(source, extract, "SUCCESS"), edge(extract, success, "SUCCESS"), edge(extract, failed, "FAILURE")));
+        var run = saveActivateAndRun(owner, resource, 0, definition, "FAILED");
+        var result = activity(run, extract);
+        assertThat(result.path("status").asText()).isEqualTo("FAILED");
+        assertThat(result.path("responseStatus").asInt()).isEqualTo(200);
+        assertThat(result.path("attemptCount").asInt()).isEqualTo(1);
+        assertThat(result.path("outputPreview").isNull()).isTrue();
+        assertThat(result.path("detail").asText()).contains("invalid value for field post_id");
+        assertThat(activity(run, success).path("status").asText()).isEqualTo("SKIPPED");
+        assertThat(activity(run, failed).path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(providerRequests).hasSize(1);
+        providerRequests.clear();
+    }
+
+    private static Map<String, Object> classificationRule(UUID id, UUID source, String label) {
+        return providerStep(id, "CONDITION", Map.of("name", "Check category", "sourceStepId", source,
+                "rule", Map.of("path", "/label", "valueType", "TEXT", "operator", "EQ", "value", label)));
     }
 
     @Test
@@ -615,6 +698,15 @@ class ExecutionAccessTest {
         owner.json("POST", workflow + "/activate", Map.of("revision", draft.path("draftRevision").asInt()), 200);
         String run = owner.json("POST", workflow + "/run", null, 202).path("runId").asText();
         await(owner, run, "SUCCEEDED");
+        providerRequests.clear();
+        var advanced = owner.json("POST", "/api/workflows/ai-draft", Map.of("prompt", "Extract and classify the post ID."), 201);
+        var advancedNodes = advanced.path("definition").path("nodes");
+        assertThat(advancedNodes.get(1).path("type").asText()).isEqualTo("AI_EXTRACT");
+        assertThat(advancedNodes.get(1).path("config").path("extractionFields").get(0).path("name").asText()).isEqualTo("post_id");
+        assertThat(advancedNodes.get(2).path("config").path("categories").get(1).path("label").asText()).isEqualTo("other");
+        var sentSchema = providerRequests.remove().body().path("text").path("format").path("schema");
+        assertThat(sentSchema.path("properties").path("nodes").path("items").path("properties").path("type").path("enum").toString())
+                .contains("AI_EXTRACT", "AI_CLASSIFY");
     }
 
     private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {
@@ -701,15 +793,8 @@ class ExecutionAccessTest {
             return builder -> builder.requestInterceptor((request, body, execution) -> {
                 var uri = request.getURI();
                 var input = JSON.readTree(body);
-                boolean generating = "workflow_draft".equals(input.path("text").path("format").path("name").asText());
                 String response = switch (uri.toString()) {
-                    case "https://api.openai.com/v1/responses" -> generating ? JSON.writeValueAsString(Map.of("status", "completed",
-                            "output", List.of(Map.of("type", "message", "content", List.of(Map.of("type", "output_text", "text",
-                                    input.path("input").asText().contains("invalid cycle")
-                                            ? GENERATED_PLAN.replace("\"to\":1", "\"to\":0") : GENERATED_PLAN)))))) : """
-                            {"status":"completed","output":[{"type":"message","content":[
-                                {"type":"output_text","text":"Sales summary from the API."}]}]}
-                            """;
+                    case "https://api.openai.com/v1/responses" -> completedAiResponse(input);
                     case "https://api.resend.com/emails" -> "{\"id\":\"simulated-message-id\"}";
                     default -> throw new java.io.IOException("Unexpected provider request in test.");
                 };
@@ -719,6 +804,23 @@ class ExecutionAccessTest {
                 result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
                 return result;
             });
+        }
+        private static String completedAiResponse(JsonNode input) {
+            var format = input.path("text").path("format");
+            String output = switch (format.path("name").asText()) {
+                case "workflow_draft" -> {
+                    String prompt = input.path("input").asText();
+                    if (prompt.contains("invalid cycle")) yield GENERATED_PLAN.replace("\"to\":1", "\"to\":0");
+                    yield prompt.contains("Extract and classify") ? GENERATED_AI_PLAN : GENERATED_PLAN;
+                }
+                case "workflow_activity" -> {
+                    if (input.path("instructions").asText().contains("Simulate invalid output")) yield "{\"post_id\":\"wrong type\"}";
+                    yield format.path("schema").path("properties").has("label") ? "{\"label\":\"first\"}" : "{\"post_id\":1}";
+                }
+                default -> "Sales summary from the API.";
+            };
+            return JSON.writeValueAsString(Map.of("status", "completed", "output", List.of(Map.of("type", "message", "content",
+                    List.of(Map.of("type", "output_text", "text", output))))));
         }
         @Bean @Primary HttpActivity testActivity(AtomicBoolean recovered) {
             var parallelReads = new CountDownLatch(2);
