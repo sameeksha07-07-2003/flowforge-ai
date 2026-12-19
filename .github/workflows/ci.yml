@@ -108,7 +108,7 @@ jobs:
       - name: Check the optional worker and Ollama deployment profiles
         run: docker compose --env-file deploy.env.example -f compose.deploy.yaml --profile worker --profile ollama config --quiet
 
-      - name: Start a separate scheduler and two Docker workers
+      - name: Start two API replicas, a scheduler, and two Docker workers
         env:
           FLOWFORGE_WORKFLOW_JOBS_ENABLED: 'false'
           FLOWFORGE_WORKFLOW_SCHEDULER_ENABLED: 'false'
@@ -116,10 +116,13 @@ jobs:
           RABBITMQ_PASSWORD: ci-docker-rabbit-only
         run: |
           compose=(docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker)
-          "${compose[@]}" up -d --build --scale worker=2
+          "${compose[@]}" up -d --build --scale core=2 --scale worker=2
           for attempt in {1..35}; do
             consumers=$("${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -cF 'flowforge.workflow.ready.v2' || true)
-            if [[ "$consumers" -ge 2 ]] && "${compose[@]}" exec -T scheduler wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"'; then
+            if [[ "$consumers" -ge 2 ]] && \
+              "${compose[@]}" exec -T --index 1 core wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"' && \
+              "${compose[@]}" exec -T --index 2 core wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"' && \
+              "${compose[@]}" exec -T scheduler wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"'; then
               exit 0
             fi
             sleep 2

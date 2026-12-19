@@ -22,10 +22,11 @@ export function ExecutionHistory() {
   useEffect(() => {
     const abort = new AbortController()
     let inFlight = false
+    let retryAt = 0
     const filters = new URLSearchParams({ q: search.trim(), days, page: String(page) })
     if (status) filters.set('status', status)
     async function fetchHistory(showLoading: boolean) {
-      if (inFlight || abort.signal.aborted) return
+      if (inFlight || abort.signal.aborted || Date.now() < retryAt) return
       inFlight = true
       if (showLoading) setBusy(true)
       try {
@@ -34,7 +35,10 @@ export function ExecutionHistory() {
       } catch (reason) {
         if (abort.signal.aborted) return
         if (reason instanceof AuthError && reason.status === 401) endSession()
-        else setError('Could not load execution history. Retry in a moment.')
+        else if (reason instanceof AuthError && (reason.status === 429 || reason.retryAfterSeconds)) {
+          retryAt = Date.now() + (reason.retryAfterSeconds ?? 5) * 1000
+          setError(reason.message)
+        } else setError('Could not load execution history. Retry in a moment.')
       } finally {
         inFlight = false
         if (!abort.signal.aborted && showLoading) setBusy(false)

@@ -1,12 +1,5 @@
 package com.flowforgeai.auth;
 
-import java.io.IOException;
-import java.time.Duration;
-
-import jakarta.servlet.FilterChain;
-import jakarta.servlet.ServletException;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -19,11 +12,10 @@ import org.springframework.security.crypto.argon2.Argon2PasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.web.SecurityFilterChain;
-import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy;
 import org.springframework.session.web.http.DefaultCookieSerializer;
-import org.springframework.web.filter.OncePerRequestFilter;
 
 @Configuration
 class SecurityConfiguration {
@@ -69,7 +61,7 @@ class SecurityConfiguration {
 
     @Bean
     SecurityFilterChain authSecurity(
-            HttpSecurity http, AuthLimits limits, HttpSessionSecurityContextRepository sessions,
+            HttpSecurity http, RequestLimits limits, ClientAddress addresses, HttpSessionSecurityContextRepository sessions,
             ObjectProvider<ClientRegistrationRepository> googleClients, GoogleAccess googleAccess) {
         http.securityContext(context -> context.securityContextRepository(sessions))
                 .authorizeHttpRequests(authorize -> authorize
@@ -91,7 +83,7 @@ class SecurityConfiguration {
                         .failureHandler((request, response, ex) -> response.setStatus(401)))
                 .logout(logout -> logout.logoutUrl("/api/auth/logout")
                         .logoutSuccessHandler((request, response, authentication) -> response.setStatus(204)))
-                .addFilterBefore(new LoginRateLimit(limits), UsernamePasswordAuthenticationFilter.class);
+                .addFilterAfter(new RequestRateLimitFilter(limits, addresses), CsrfFilter.class);
 
         ClientRegistrationRepository clients = googleClients.getIfAvailable();
         if (clients != null) {
@@ -103,31 +95,4 @@ class SecurityConfiguration {
         return http.build();
     }
 
-    private static class LoginRateLimit extends OncePerRequestFilter {
-        private final AuthLimits limits;
-
-        LoginRateLimit(AuthLimits limits) {
-            this.limits = limits;
-        }
-
-        @Override
-        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
-                throws ServletException, IOException {
-            if ("POST".equals(request.getMethod()) && "/api/auth/login".equals(request.getServletPath())) {
-                String email = request.getParameter("email");
-                if (email == null || email.length() > 254 || !limits.allow(
-                        "login-account:" + AuthService.normalizeEmail(email), 10, Duration.ofMinutes(5))
-                        || !limits.allow("login-ip:" + request.getRemoteAddr(), 80, Duration.ofMinutes(5))) {
-                    response.setStatus(email == null || email.length() > 254 ? 401 : 429);
-                    return;
-                }
-                String password = request.getParameter("password");
-                if (password == null || password.length() > 128) {
-                    response.setStatus(401);
-                    return;
-                }
-            }
-            chain.doFilter(request, response);
-        }
-    }
 }

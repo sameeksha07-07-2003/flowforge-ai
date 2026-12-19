@@ -58,6 +58,7 @@ flowforge:
     resend-fallback-key: ${RESEND_API_KEY:}
     email-from: ${FLOWFORGE_WORKFLOW_EMAIL_FROM:}
   auth:
+    trusted-client-proxies: ${FLOWFORGE_TRUSTED_CLIENT_PROXIES:}
     public-origin: ${FLOWFORGE_PUBLIC_ORIGIN:http://localhost:5173}
     secure-cookies: ${FLOWFORGE_SECURE_COOKIES:true}
     policy-version: ${FLOWFORGE_POLICY_VERSION:local-preview}

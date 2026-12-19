@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -79,6 +80,11 @@ class ExecutionAccessTest {
     @Autowired ExecutionStore store;
     @Autowired AtomicBoolean providerRecovered;
     @Autowired BlockingQueue<ProviderRequest> providerRequests;
+
+    @BeforeEach
+    void clearRateLimits() {
+        jdbc.sql("DELETE FROM request_rate_limits").update();
+    }
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {

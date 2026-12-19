@@ -48,6 +48,25 @@ If port 5173 is occupied, pick a free port with `npm.cmd run dev -- --port 5174`
 
 When Google or Resend configuration is missing, the corresponding control displays a configuration message. Use the provider dashboards for live credentials and keep them in the local environment or a hosted secret store.
 
+### Shared request limits
+
+The API uses PostgreSQL to keep request budgets consistent across backend instances and restarts. Each window starts with the first request. An atomic update reserves one request, and the database clock determines when the window expires. Exceeded budgets return HTTP 429 with `Retry-After` in seconds. The frontend displays the waiting time and delays automatic execution polling. A database error while checking a budget produces HTTP 503 for the protected request, and an expiry index supports periodic cleanup. The rate-limit table stores hashed subject keys and counters.
+
+| Requests | Scope | Limit |
+|---|---|---|
+| Login | IP and normalized email | 80 and 10 per 5 minutes |
+| Sign-up, password recovery, password reset | IP | 15, 20, and 20 per 5 minutes |
+| Recovery email | Normalized email | 3 per 15 minutes |
+| Google start/complete and OAuth redirect/callback | IP | 30 and 60 per 5 minutes, respectively |
+| CSRF token | IP when signed out, account when signed in | 120 per 5 minutes, 180 per minute |
+| Workspace reads and ordinary writes | Account | 300 and 60 per minute |
+| Workflow creation and AI draft generation | Account | 20 and 10 per hour |
+| Manual run and resume | Account | 20 per minute combined |
+
+Password recovery returns the same accepted response when its email budget is exhausted or the account is unknown. Workspace budgets use the ID from the authenticated session across all browsers and replicas. Scheduled workflows remain governed by the scheduler and run leases.
+
+For direct requests, IP budgets use the transport peer address, with IPv6 grouped by /64. Trusted reverse proxies may set `X-Real-IP` after overwriting incoming values. The Docker deployment configures `FLOWFORGE_TRUSTED_CLIENT_PROXIES` for its private network and Caddy supplies this header. For other deployments, leave this setting empty to use the transport peer until you have verified the ingress addresses and its header-overwriting behavior. Users behind the same unconfigured hosted proxy may share its IP budget. Account-level budgets remain independent.
+
 ## Workflow execution
 
 API Call activities send requests to configured public HTTPS hosts. JSONPlaceholder is available by default. Set `FLOWFORGE_HTTP_ALLOWED_HOSTS` to a comma-separated list to enable other hosts, then restart the backend. The runner records bounded response previews and retries transient GET and HEAD failures up to twice before taking a Failure branch.

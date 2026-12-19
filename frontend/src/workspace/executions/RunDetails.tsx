@@ -32,8 +32,9 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
   useEffect(() => {
     const abort = new AbortController()
     let fetching = false
+    let retryAt = 0
     async function get() {
-      if (fetching || abort.signal.aborted) return
+      if (fetching || abort.signal.aborted || Date.now() < retryAt) return
       fetching = true
       try {
         const result = await executionApi.details(id, abort.signal)
@@ -41,7 +42,10 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
       } catch (reason) {
         if (abort.signal.aborted) return
         if (reason instanceof AuthError && reason.status === 401) endSession()
-        else setError(reason instanceof AuthError && reason.status === 404 ? 'Execution not found.' : 'Could not load this execution.')
+        else if (reason instanceof AuthError && (reason.status === 429 || reason.retryAfterSeconds)) {
+          retryAt = Date.now() + (reason.retryAfterSeconds ?? 5) * 1000
+          setError(reason.message)
+        } else setError(reason instanceof AuthError && reason.status === 404 ? 'Execution not found.' : 'Could not load this execution.')
       } finally { fetching = false }
     }
     void get()

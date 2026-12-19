@@ -15,6 +15,7 @@ export class AuthError extends Error {
     readonly status: number,
     readonly fields: Record<string, string> = {},
     readonly issues: ApiIssue[] = [],
+    readonly retryAfterSeconds?: number,
   ) {
     super(message)
   }
@@ -41,7 +42,16 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
     const fallback = response.status === 429
       ? 'Too many attempts. Try again in a few minutes.'
       : 'The request could not be completed. Please try again.'
-    throw new AuthError(json.message ?? json.detail ?? fallback, response.status, json.fields, json.issues)
+    let message = json.message ?? json.detail ?? fallback
+    const retryHeader = response.headers.get('Retry-After')
+    const seconds = retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : 0
+    const retryAfter = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
+    if (retryAfter && (response.status === 429 || response.status === 503)) {
+      const minutes = Math.ceil(retryAfter / 60)
+      const wait = retryAfter < 60 ? `${retryAfter} second${retryAfter === 1 ? '' : 's'}` : `${minutes} minute${minutes === 1 ? '' : 's'}`
+      message = `${json.message ?? json.detail ?? 'Please wait.'} Try again in ${wait}.`
+    }
+    throw new AuthError(message, response.status, json.fields, json.issues, retryAfter)
   }
   const body = await response.text()
   return (body ? JSON.parse(body) : undefined) as T
