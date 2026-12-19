@@ -1,5 +1,6 @@
 package com.flowforgeai.workflow;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -12,9 +13,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.amqp.AmqpException;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageBuilder;
 import org.springframework.amqp.core.MessageDeliveryMode;
-import org.springframework.amqp.core.MessagePostProcessor;
+import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.core.ReturnedMessage;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
@@ -168,17 +170,17 @@ class WorkflowDispatchOutboxTest {
         RabbitTemplate rabbit = mock(RabbitTemplate.class);
         List<String> messageIds = new ArrayList<>();
         doAnswer(invocation -> {
-            CorrelationData correlation = invocation.getArgument(4);
+            CorrelationData correlation = invocation.getArgument(3);
             messageIds.add(correlation.getId());
-            MessagePostProcessor configure = invocation.getArgument(3);
-            var message = configure.postProcessMessage(MessageBuilder.withBody(new byte[0]).build());
+            Message message = invocation.getArgument(2);
             assertThat(message.getMessageProperties().getMessageId()).isEqualTo(correlation.getId());
             assertThat(message.getMessageProperties().getDeliveryMode()).isEqualTo(MessageDeliveryMode.PERSISTENT);
+            assertThat(message.getMessageProperties().getContentType()).isEqualTo(MessageProperties.CONTENT_TYPE_TEXT_PLAIN);
+            assertThat(new String(message.getBody(), StandardCharsets.US_ASCII)).isEqualTo(run.toString());
             if (messageIds.size() == 1) throw new AmqpException("Simulated broker outage");
             correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
             return null;
-        }).when(rabbit).convertAndSend(eq(""), eq(WorkflowRabbit.READY_QUEUE), eq(run.toString()),
-                any(MessagePostProcessor.class), any(CorrelationData.class));
+        }).when(rabbit).send(eq(""), eq(WorkflowRabbit.READY_QUEUE), any(Message.class), any(CorrelationData.class));
         var relay = new WorkflowDispatchRelay(outbox, rabbit);
 
         relay.publishPending();
@@ -197,7 +199,7 @@ class WorkflowDispatchOutboxTest {
         RabbitTemplate rabbit = mock(RabbitTemplate.class);
         List<String> messageIds = new ArrayList<>();
         doAnswer(invocation -> {
-            CorrelationData correlation = invocation.getArgument(4);
+            CorrelationData correlation = invocation.getArgument(3);
             messageIds.add(correlation.getId());
             if (messageIds.size() == 1) {
                 correlation.getFuture().complete(new CorrelationData.Confirm(false, "nack"));
@@ -207,8 +209,7 @@ class WorkflowDispatchOutboxTest {
                 correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
             }
             return null;
-        }).when(rabbit).convertAndSend(eq(""), eq(WorkflowRabbit.READY_QUEUE), eq(run.toString()),
-                any(MessagePostProcessor.class), any(CorrelationData.class));
+        }).when(rabbit).send(eq(""), eq(WorkflowRabbit.READY_QUEUE), any(Message.class), any(CorrelationData.class));
         var relay = new WorkflowDispatchRelay(outbox, rabbit);
 
         relay.publishPending();
@@ -239,6 +240,18 @@ class WorkflowDispatchOutboxTest {
         assertThat(pending(run)).isZero();
         verifyNoInteractions(rabbit);
         assertThat(store.claim(Instant.now())).isEmpty();
+    }
+
+    @Test
+    void duplicateOrUnknownNotificationCannotClaimAnUnrelatedRun() {
+        UUID first = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        UUID second = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        Instant now = Instant.now();
+
+        assertThat(store.claim(now, second)).get().extracting(ExecutionStore.Job::id).isEqualTo(second);
+        assertThat(store.claim(now, second)).isEmpty();
+        assertThat(store.claim(now, UUID.randomUUID())).isEmpty();
+        assertThat(store.claim(now)).get().extracting(ExecutionStore.Job::id).isEqualTo(first);
     }
 
     @Test

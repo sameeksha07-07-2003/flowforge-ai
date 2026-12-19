@@ -1,5 +1,6 @@
 package com.flowforgeai.workflow;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -8,7 +9,9 @@ import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpException;
+import org.springframework.amqp.core.MessageBuilder;
 import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -38,11 +41,11 @@ class WorkflowDispatchRelay {
             }
             try {
                 var correlation = new CorrelationData(notification.id().toString());
-                rabbit.convertAndSend("", WorkflowRabbit.READY_QUEUE, notification.runId().toString(), message -> {
-                    message.getMessageProperties().setMessageId(notification.id().toString());
-                    message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
-                    return message;
-                }, correlation);
+                var message = MessageBuilder.withBody(notification.runId().toString().getBytes(StandardCharsets.US_ASCII))
+                        .setMessageId(notification.id().toString())
+                        .setContentType(MessageProperties.CONTENT_TYPE_TEXT_PLAIN)
+                        .setDeliveryMode(MessageDeliveryMode.PERSISTENT).build();
+                rabbit.send("", WorkflowRabbit.READY_QUEUE, message, correlation);
                 var confirmation = correlation.getFuture().get(3, TimeUnit.SECONDS);
                 if (confirmation.ack() && correlation.getReturned() == null) {
                     outbox.complete(notification);

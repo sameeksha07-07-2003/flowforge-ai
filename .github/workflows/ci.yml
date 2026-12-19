@@ -35,6 +35,7 @@ jobs:
         env:
           RABBITMQ_DEFAULT_USER: flowforge_ci
           RABBITMQ_DEFAULT_PASS: ci-test-only
+          RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '-rabbit dead_letter_worker_publisher_confirm_timeout 2000'
         ports:
           - 5672/tcp
         options: >-
@@ -117,7 +118,7 @@ jobs:
           compose=(docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker)
           "${compose[@]}" up -d --build --scale worker=2
           for attempt in {1..35}; do
-            consumers=$("${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -cF 'flowforge.workflow.ready' || true)
+            consumers=$("${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -cF 'flowforge.workflow.ready.v2' || true)
             if [[ "$consumers" -ge 2 ]] && "${compose[@]}" exec -T scheduler wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"'; then
               exit 0
             fi

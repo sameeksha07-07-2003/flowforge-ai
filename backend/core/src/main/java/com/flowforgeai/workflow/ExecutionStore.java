@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 import org.springframework.http.HttpStatus;
@@ -90,12 +91,28 @@ class ExecutionStore {
                 RETURNING r.id
                 """).param("now", timestamp(now)).query(UUID.class).list();
         for (UUID id : deleted) closeUnfinished(id, now, "CANCELED", "Workflow deleted.");
+        return claimMatching(now, null);
+    }
+
+    @Transactional
+    public java.util.Optional<Job> claim(Instant now, UUID runId) {
+        return claimMatching(now, Objects.requireNonNull(runId));
+    }
+
+    private java.util.Optional<Job> claimMatching(Instant now, UUID runId) {
+        // A broker notification can only claim its own queued run. Polling also recovers expired leases and retries.
+        String eligible = runId == null ? """
+                status = 'QUEUED' OR (status = 'WAITING_RETRY' AND next_attempt_at <= :now)
+                OR (status = 'RUNNING' AND (lease_until IS NULL OR lease_until <= :now))
+                """ : """
+                id = :run AND status = 'QUEUED' AND EXISTS (
+                    SELECT 1 FROM workflows w WHERE w.id = workflow_runs.workflow_id AND w.deleted_at IS NULL)
+                """;
         UUID token = UUID.randomUUID();
-        var claim = jdbc.sql("""
+        var statement = jdbc.sql("""
                 WITH candidate AS (
                     SELECT id, status FROM workflow_runs
-                    WHERE status = 'QUEUED' OR (status = 'WAITING_RETRY' AND next_attempt_at <= :now)
-                        OR (status = 'RUNNING' AND (lease_until IS NULL OR lease_until <= :now))
+                    WHERE %s
                     ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
                 ), claimed AS (
                     UPDATE workflow_runs r SET status = 'RUNNING', started_at = coalesce(r.started_at, :now),
@@ -106,8 +123,10 @@ class ExecutionStore {
                 SELECT c.id, c.previous_status, v.definition::text, w.owner_id FROM claimed c
                 JOIN workflow_versions v ON v.workflow_id = c.workflow_id AND v.version = c.version
                 JOIN workflows w ON w.id = c.workflow_id
-                """).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS))).param("token", token)
-                .query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token, rs.getObject("owner_id", UUID.class),
+                """.formatted(eligible)).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS)))
+                .param("token", token);
+        if (runId != null) statement.param("run", runId);
+        var claim = statement.query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token, rs.getObject("owner_id", UUID.class),
                         definition(rs.getString("definition"))), "RUNNING".equals(rs.getString("previous_status")))).optional();
         return claim.filter(picked -> !picked.interrupted() || recover(picked.job(), now)).map(Claim::job);
     }

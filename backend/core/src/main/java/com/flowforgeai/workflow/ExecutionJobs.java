@@ -36,7 +36,7 @@ class ExecutionJobs {
     private final WorkflowDataActivities data;
     private final WorkflowConnections connections;
     private final long retrySeconds;
-    private final ReentrantLock runSlot = new ReentrantLock();
+    private final ReentrantLock runSlot = new ReentrantLock(true);
     private volatile LeaseRenewal activeLease;
 
     ExecutionJobs(ExecutionStore store, HttpActivity http, WorkflowActivityProviders providers, WorkflowDataActivities data,
@@ -52,18 +52,26 @@ class ExecutionJobs {
 
     @Scheduled(fixedDelayString = "${flowforge.workflow.run-poll-ms:${flowforge.workflow.poll-ms:1000}}")
     void runs() {
-        if (!runSlot.tryLock()) return;
-        claimAndRun();
-    }
-
-    void wake() throws InterruptedException {
-        runSlot.lockInterruptibly();
-        claimAndRun();
-    }
-
-    private void claimAndRun() {
         try {
-            store.claim(Instant.now()).ifPresent(this::execute);
+            // A waiting database poll gets a turn even when broker deliveries keep arriving.
+            runSlot.lockInterruptibly();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        claimAndRun(null);
+    }
+
+    void wake(UUID runId) throws InterruptedException {
+        runSlot.lockInterruptibly();
+        claimAndRun(runId);
+    }
+
+    private void claimAndRun(UUID runId) {
+        try {
+            Instant now = Instant.now();
+            var job = runId == null ? store.claim(now) : store.claim(now, runId);
+            job.ifPresent(this::execute);
         } finally {
             runSlot.unlock();
         }
