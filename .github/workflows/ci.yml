@@ -71,7 +71,7 @@ jobs:
           from xml.etree import ElementTree
 
           for suite in ("com.flowforgeai.auth.AccountAccessTest", "com.flowforgeai.workflow.ExecutionAccessTest",
-                        "com.flowforgeai.workflow.RabbitWorkflowTest"):
+                        "com.flowforgeai.workflow.RabbitWorkflowTest", "com.flowforgeai.workflow.WorkflowDispatchOutboxTest"):
               report = Path(f"TEST-{suite}.xml")
               if not report.is_file():
                   raise SystemExit(f"Missing test report for {suite}")
@@ -107,16 +107,18 @@ jobs:
       - name: Check the optional worker and Ollama deployment profiles
         run: docker compose --env-file deploy.env.example -f compose.deploy.yaml --profile worker --profile ollama config --quiet
 
-      - name: Start a separate Docker worker and check its RabbitMQ consumer
+      - name: Start a separate scheduler and two Docker workers
         env:
           FLOWFORGE_WORKFLOW_JOBS_ENABLED: 'false'
+          FLOWFORGE_WORKFLOW_SCHEDULER_ENABLED: 'false'
           FLOWFORGE_WORKFLOW_RABBIT_ENABLED: 'true'
           RABBITMQ_PASSWORD: ci-docker-rabbit-only
         run: |
           compose=(docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker)
-          "${compose[@]}" up -d --build
-          for attempt in {1..20}; do
-            if "${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -F 'flowforge.workflow.ready'; then
+          "${compose[@]}" up -d --build --scale worker=2
+          for attempt in {1..35}; do
+            consumers=$("${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -cF 'flowforge.workflow.ready' || true)
+            if [[ "$consumers" -ge 2 ]] && "${compose[@]}" exec -T scheduler wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"'; then
               exit 0
             fi
             sleep 2

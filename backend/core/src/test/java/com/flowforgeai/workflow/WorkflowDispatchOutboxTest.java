@@ -1,0 +1,289 @@
+package com.flowforgeai.workflow;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.amqp.AmqpException;
+import org.springframework.amqp.core.MessageBuilder;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessagePostProcessor;
+import org.springframework.amqp.core.ReturnedMessage;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+@EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "flowforge.workflow.rabbit-enabled=true", "flowforge.workflow.outbox-publisher-enabled=false",
+        "flowforge.workflow.jobs-enabled=false", "flowforge.workflow.scheduler-enabled=false",
+        "spring.rabbitmq.dynamic=false"
+})
+class WorkflowDispatchOutboxTest {
+    @Autowired JdbcClient jdbc;
+    @Autowired Workflows workflows;
+    @Autowired WorkflowBuilder builder;
+    @Autowired ExecutionStore store;
+    @Autowired WorkflowDispatchOutbox outbox;
+    @Autowired TransactionTemplate transactions;
+    @Autowired(required = false) ExecutionJobs worker;
+    @Autowired(required = false) WorkflowScheduleJobs scheduler;
+    @Autowired(required = false) WorkflowDispatchRelay autoRelay;
+
+    private UUID owner;
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry registry) {
+        ExecutionAccessTest.database(registry);
+    }
+
+    @BeforeEach
+    void createOwner() {
+        owner = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO app_users (id, full_name, email, google_subject, policy_version)
+                VALUES (:id, 'Outbox Test', :email, :subject, 'test')
+                """).param("id", owner).param("email", owner + "@example.com").param("subject", owner.toString()).update();
+    }
+
+    @AfterEach
+    void clearPendingTestRuns() {
+        jdbc.sql("""
+                DELETE FROM workflow_dispatch_outbox WHERE run_id IN (
+                    SELECT r.id FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id WHERE w.owner_id = :owner)
+                """).param("owner", owner).update();
+        jdbc.sql("""
+                UPDATE workflow_runs SET status = 'CANCELED', finished_at = CURRENT_TIMESTAMP,
+                    lease_token = NULL, lease_until = NULL, next_attempt_at = NULL
+                WHERE workflow_id IN (SELECT id FROM workflows WHERE owner_id = :owner)
+                    AND status IN ('QUEUED', 'RUNNING', 'WAITING_RETRY')
+                """).param("owner", owner).update();
+        jdbc.sql("DELETE FROM workflow_schedules WHERE workflow_id IN (SELECT id FROM workflows WHERE owner_id = :owner)")
+                .param("owner", owner).update();
+    }
+
+    @Test
+    void apiOnlyRoleLeavesJobsDurableUntilAPublisherOrWorkerIsAvailable() {
+        assertThat(worker).isNull();
+        assertThat(scheduler).isNull();
+        assertThat(autoRelay).isNull();
+        UUID workflow = fixture(WorkflowTrigger.MANUAL).workflow();
+
+        UUID run = store.manual(owner, workflow);
+        assertThat(store.manual(owner, workflow)).isEqualTo(run);
+        assertThat(pending(run)).isEqualTo(1);
+    }
+
+    @Test
+    void runAndNotificationCommitOrRollBackTogether() {
+        UUID workflow = fixture(WorkflowTrigger.MANUAL).workflow();
+
+        UUID rolledBack = transactions.execute(status -> {
+            UUID run = store.manual(owner, workflow);
+            assertThat(pending(run)).isEqualTo(1);
+            status.setRollbackOnly();
+            return run;
+        });
+        assertThat(pending(rolledBack)).isZero();
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM workflow_runs WHERE id = :run")
+                .param("run", rolledBack).query(Long.class).single()).isZero();
+        assertThat(pending(store.manual(owner, workflow))).isEqualTo(1);
+    }
+
+    @Test
+    void oneScheduledOccurrenceCreatesOneOutboxNotification() {
+        UUID workflow = fixture(new WorkflowTrigger(WorkflowTrigger.Mode.SCHEDULED,
+                WorkflowTrigger.Frequency.DAILY, "09:00", "UTC", null)).workflow();
+        jdbc.sql("UPDATE workflow_schedules SET next_run_at = CURRENT_TIMESTAMP - interval '1 minute' WHERE workflow_id = :id")
+                .param("id", workflow).update();
+
+        Instant now = Instant.now();
+        store.enqueueDue(now);
+        store.enqueueDue(now);
+        UUID run = jdbc.sql("SELECT id FROM workflow_runs WHERE workflow_id = :id AND invocation = 'SCHEDULED'")
+                .param("id", workflow).query(UUID.class).single();
+        assertThat(pending(run)).isEqualTo(1);
+    }
+
+    @Test
+    void distinctRelaysClaimDistinctNotifications() throws Exception {
+        UUID first = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        UUID second = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        Instant now = Instant.now();
+        Callable<WorkflowDispatchOutbox.Notification> claim = () -> outbox.claim(now).orElseThrow();
+
+        try (var threads = Executors.newFixedThreadPool(2)) {
+            var futures = threads.invokeAll(List.of(claim, claim));
+            var one = futures.get(0).get();
+            var two = futures.get(1).get();
+            assertThat(List.of(one.runId(), two.runId())).containsExactlyInAnyOrder(first, second);
+            assertThat(one.id()).isNotEqualTo(two.id());
+            assertThat(outbox.complete(one)).isTrue();
+            assertThat(outbox.complete(two)).isTrue();
+        }
+    }
+
+    @Test
+    void expiredPublisherLeaseCanBeRecoveredAndStaleCompletionIsRejected() {
+        UUID run = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        Instant now = Instant.now();
+        var old = outbox.claim(now).orElseThrow();
+        assertThat(old.runId()).isEqualTo(run);
+        assertThat(outbox.claim(now)).isEmpty();
+        var replacement = outbox.claim(now.plusSeconds(31)).orElseThrow();
+
+        assertThat(replacement.id()).isEqualTo(old.id());
+        assertThat(replacement.token()).isNotEqualTo(old.token());
+        assertThat(replacement.attempts()).isEqualTo(2);
+        outbox.retry(old, now);
+        assertThat(outbox.complete(old)).isFalse();
+        assertThat(outbox.claim(now.plusSeconds(31))).isEmpty();
+        assertThat(outbox.complete(replacement)).isTrue();
+    }
+
+    @Test
+    void brokerOutageRetainsNotificationAndRetriesWithTheSameMessageId() {
+        UUID run = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        RabbitTemplate rabbit = mock(RabbitTemplate.class);
+        List<String> messageIds = new ArrayList<>();
+        doAnswer(invocation -> {
+            CorrelationData correlation = invocation.getArgument(4);
+            messageIds.add(correlation.getId());
+            MessagePostProcessor configure = invocation.getArgument(3);
+            var message = configure.postProcessMessage(MessageBuilder.withBody(new byte[0]).build());
+            assertThat(message.getMessageProperties().getMessageId()).isEqualTo(correlation.getId());
+            assertThat(message.getMessageProperties().getDeliveryMode()).isEqualTo(MessageDeliveryMode.PERSISTENT);
+            if (messageIds.size() == 1) throw new AmqpException("Simulated broker outage");
+            correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbit).convertAndSend(eq(""), eq(WorkflowRabbit.READY_QUEUE), eq(run.toString()),
+                any(MessagePostProcessor.class), any(CorrelationData.class));
+        var relay = new WorkflowDispatchRelay(outbox, rabbit);
+
+        relay.publishPending();
+        assertThat(pending(run)).isEqualTo(1);
+        assertThat(messageIds).hasSize(1);
+        makeRetryDue(run);
+        relay.publishPending();
+
+        assertThat(pending(run)).isZero();
+        assertThat(messageIds).containsExactly(messageIds.getFirst(), messageIds.getFirst());
+    }
+
+    @Test
+    void negativeConfirmsAndUnroutableMessagesRemainDurable() {
+        UUID run = store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow());
+        RabbitTemplate rabbit = mock(RabbitTemplate.class);
+        List<String> messageIds = new ArrayList<>();
+        doAnswer(invocation -> {
+            CorrelationData correlation = invocation.getArgument(4);
+            messageIds.add(correlation.getId());
+            if (messageIds.size() == 1) {
+                correlation.getFuture().complete(new CorrelationData.Confirm(false, "nack"));
+            } else {
+                if (messageIds.size() == 2) correlation.setReturned(new ReturnedMessage(
+                        MessageBuilder.withBody(new byte[0]).build(), 312, "NO_ROUTE", "", WorkflowRabbit.READY_QUEUE));
+                correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
+            }
+            return null;
+        }).when(rabbit).convertAndSend(eq(""), eq(WorkflowRabbit.READY_QUEUE), eq(run.toString()),
+                any(MessagePostProcessor.class), any(CorrelationData.class));
+        var relay = new WorkflowDispatchRelay(outbox, rabbit);
+
+        relay.publishPending();
+        assertThat(pending(run)).isEqualTo(1);
+        makeRetryDue(run);
+        relay.publishPending();
+        assertThat(pending(run)).isEqualTo(1);
+        makeRetryDue(run);
+        relay.publishPending();
+        assertThat(pending(run)).isZero();
+        assertThat(messageIds).hasSize(3).containsOnly(messageIds.getFirst());
+    }
+
+    @Test
+    void databasePollingCompletesRunAndRetiresObsoleteNotification() {
+        Fixture fixture = fixture(WorkflowTrigger.MANUAL);
+        UUID run = store.manual(owner, fixture.workflow());
+        var job = store.claim(Instant.now()).orElseThrow();
+        assertThat(job.id()).isEqualTo(run);
+        int attempt = store.beginStep(job, fixture.step(), Instant.now());
+        store.finishStep(job, fixture.step(), attempt, ExecutionStore.StepStatus.SUCCEEDED,
+                new HttpActivity.Result(200, "{}", null, false), Instant.now(), null);
+        store.finish(job, ExecutionStore.RunStatus.SUCCEEDED, null, Instant.now());
+        RabbitTemplate rabbit = mock(RabbitTemplate.class);
+
+        new WorkflowDispatchRelay(outbox, rabbit).publishPending();
+
+        assertThat(pending(run)).isZero();
+        verifyNoInteractions(rabbit);
+        assertThat(store.claim(Instant.now())).isEmpty();
+    }
+
+    @Test
+    void resumedRunCreatesANewNotificationWithItsExistingIdentity() {
+        Fixture fixture = fixture(WorkflowTrigger.MANUAL);
+        UUID run = store.manual(owner, fixture.workflow());
+        var original = outbox.claim(Instant.now()).orElseThrow();
+        assertThat(outbox.complete(original)).isTrue();
+        var job = store.claim(Instant.now()).orElseThrow();
+        assertThat(job.id()).isEqualTo(run);
+        int attempt = store.beginStep(job, fixture.step(), Instant.now());
+        store.finishStep(job, fixture.step(), attempt, ExecutionStore.StepStatus.FAILED,
+                new HttpActivity.Result(404, null, "API returned HTTP 404.", false), Instant.now(), null);
+        store.finish(job, ExecutionStore.RunStatus.FAILED, "API failed.", Instant.now());
+
+        store.resume(owner, run, fixture.step());
+
+        var resumed = outbox.claim(Instant.now()).orElseThrow();
+        assertThat(resumed.runId()).isEqualTo(run);
+        assertThat(resumed.id()).isNotEqualTo(original.id());
+        assertThat(store.progress(run)).singleElement().satisfies(step -> {
+            assertThat(step.attempts()).isEqualTo(1);
+            assertThat(step.status()).isEqualTo(ExecutionStore.StepStatus.PENDING);
+        });
+    }
+
+    private Fixture fixture(WorkflowTrigger trigger) {
+        UUID workflow = workflows.create(owner, "Outbox integration test", "").id();
+        var config = new WorkflowDefinition.ActivityConfig("Fetch fixture", "GET", "https://jsonplaceholder.typicode.com/posts/1",
+                null, null, null, null, null, false, List.of(), null, null);
+        var step = new WorkflowDefinition.Node(UUID.randomUUID(), "API_CALL", 24, 24, config);
+        builder.save(owner, workflow, 0, new WorkflowDefinition(List.of(step), List.of(), trigger));
+        builder.activate(owner, workflow, 1);
+        return new Fixture(workflow, step.id());
+    }
+
+    private long pending(UUID run) {
+        return jdbc.sql("SELECT COUNT(*) FROM workflow_dispatch_outbox WHERE run_id = :run")
+                .param("run", run).query(Long.class).single();
+    }
+
+    private void makeRetryDue(UUID run) {
+        jdbc.sql("UPDATE workflow_dispatch_outbox SET available_at = CURRENT_TIMESTAMP - interval '1 second' WHERE run_id = :run")
+                .param("run", run).update();
+    }
+
+    private record Fixture(UUID workflow, UUID step) {}
+}

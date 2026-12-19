@@ -50,12 +50,18 @@ class ExecutionJobs {
         this.retrySeconds = Math.max(1, retrySeconds);
     }
 
-    @Scheduled(fixedDelayString = "${flowforge.workflow.poll-ms:1000}")
-    void schedules() { store.enqueueDue(Instant.now()); }
-
     @Scheduled(fixedDelayString = "${flowforge.workflow.run-poll-ms:${flowforge.workflow.poll-ms:1000}}")
     void runs() {
         if (!runSlot.tryLock()) return;
+        claimAndRun();
+    }
+
+    void wake() throws InterruptedException {
+        runSlot.lockInterruptibly();
+        claimAndRun();
+    }
+
+    private void claimAndRun() {
         try {
             store.claim(Instant.now()).ifPresent(this::execute);
         } finally {

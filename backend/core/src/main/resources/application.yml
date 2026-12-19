@@ -21,6 +21,10 @@ spring:
       initialize-schema: never
   rabbitmq:
     connection-timeout: 2s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
     listener:
       simple:
         prefetch: 1
@@ -28,14 +32,17 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 4
   mvc:
     problemdetails:
       enabled: true
 flowforge:
   workflow:
     jobs-enabled: ${FLOWFORGE_WORKFLOW_JOBS_ENABLED:true}
+    scheduler-enabled: ${FLOWFORGE_WORKFLOW_SCHEDULER_ENABLED:${flowforge.workflow.jobs-enabled:true}}
     rabbit-enabled: ${FLOWFORGE_WORKFLOW_RABBIT_ENABLED:false}
+    outbox-publisher-enabled: ${FLOWFORGE_WORKFLOW_OUTBOX_PUBLISHER_ENABLED:true}
+    outbox-poll-ms: ${FLOWFORGE_WORKFLOW_OUTBOX_POLL_MS:250}
     poll-ms: ${FLOWFORGE_WORKFLOW_POLL_MS:1000}
     allowed-http-hosts: ${FLOWFORGE_HTTP_ALLOWED_HOSTS:jsonplaceholder.typicode.com}
     connections-key: ${FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY:}

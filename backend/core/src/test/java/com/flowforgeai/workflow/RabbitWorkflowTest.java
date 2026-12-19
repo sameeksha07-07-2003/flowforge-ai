@@ -55,11 +55,24 @@ class RabbitWorkflowTest {
 
         UUID run = store.manual(owner, workflow);
         assertThat(awaitStatus(run)).isEqualTo("SUCCEEDED");
-        worker.runs();
+        assertThat(awaitOutboxEmpty(run)).isTrue();
+        worker.wake();
+        worker.wake();
         assertThat(store.progress(run)).singleElement().satisfies(progress -> {
             assertThat(progress.attempts()).isEqualTo(1);
             assertThat(progress.output()).isEqualTo("{\"id\":1}");
         });
+    }
+
+    private boolean awaitOutboxEmpty(UUID run) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        do {
+            long count = jdbc.sql("SELECT COUNT(*) FROM workflow_dispatch_outbox WHERE run_id = :run")
+                    .param("run", run).query(Long.class).single();
+            if (count == 0) return true;
+            TimeUnit.MILLISECONDS.sleep(50);
+        } while (System.nanoTime() < deadline);
+        return false;
     }
 
     private String awaitStatus(UUID run) throws InterruptedException {
