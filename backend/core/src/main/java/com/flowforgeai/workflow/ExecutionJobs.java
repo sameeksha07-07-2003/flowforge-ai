@@ -32,6 +32,7 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(name = "flowforge.workflow.jobs-enabled", havingValue = "true", matchIfMissing = true)
 class ExecutionJobs {
     private static final int MAX_PARALLEL_STEPS = 3;
+    static final int MAX_POLL_BATCH = 16;
     private final ExecutionStore store;
     private final HttpActivity http;
     private final WorkflowActivityProviders providers;
@@ -58,14 +59,17 @@ class ExecutionJobs {
 
     @Scheduled(fixedDelayString = "${flowforge.workflow.run-poll-ms:${flowforge.workflow.poll-ms:1000}}")
     void runs() {
-        try {
-            // A waiting database poll gets a turn even when broker deliveries keep arriving.
-            runSlot.lockInterruptibly();
-        } catch (InterruptedException stopped) {
-            Thread.currentThread().interrupt();
-            return;
+        // Drain an available backlog without sleeping between runs. Reacquire the fair
+        // lock for each claim so a waiting RabbitMQ delivery can also make progress.
+        for (int claimed = 0; claimed < MAX_POLL_BATCH; claimed++) {
+            try {
+                runSlot.lockInterruptibly();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!claimAndRun(null)) return;
         }
-        claimAndRun(null);
     }
 
     void wake(UUID runId) throws InterruptedException {
@@ -73,11 +77,13 @@ class ExecutionJobs {
         claimAndRun(runId);
     }
 
-    private void claimAndRun(UUID runId) {
+    private boolean claimAndRun(UUID runId) {
         try {
             Instant now = Instant.now();
             var job = runId == null ? store.claim(now) : store.claim(now, runId);
-            job.ifPresent(claimed -> execute(claimed, runId == null ? "DATABASE" : "RABBITMQ"));
+            if (job.isEmpty()) return false;
+            execute(job.orElseThrow(), runId == null ? "DATABASE" : "RABBITMQ");
+            return true;
         } finally {
             runSlot.unlock();
         }

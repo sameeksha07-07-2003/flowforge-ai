@@ -148,7 +148,8 @@ class ExecutionAccessTest {
         var scrape = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + managementPort
                 + "/actuator/prometheus")).GET().build(), HttpResponse.BodyHandlers.ofString());
         assertThat(scrape.statusCode()).isEqualTo(200);
-        assertThat(scrape.body()).contains("flowforge_workflow_activity_seconds_count", "flowforge_workflow_transitions_total")
+        assertThat(scrape.body()).contains("flowforge_workflow_activity_seconds_count", "flowforge_workflow_transitions_total",
+                        "flowforge_workflow_queue_wait_seconds_count")
                 .doesNotContain(run, traceId, "trace-test-secret");
         var publicScrape = owner.request("GET", "/actuator/prometheus", null, null);
         assertThat(publicScrape.statusCode()).isIn(401, 403, 404);

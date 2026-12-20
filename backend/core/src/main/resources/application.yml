@@ -94,6 +94,7 @@ management:
         flowforge.workflow.activity: true
         flowforge.workflow.worker: true
         flowforge.workflow.dispatch: true
+        flowforge.workflow.queue.wait: true
 flowforge:
   workflow:
     jobs-enabled: ${FLOWFORGE_WORKFLOW_JOBS_ENABLED:true}

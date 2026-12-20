@@ -49,6 +49,10 @@ class WorkflowDispatchOutboxTest {
     @Autowired ExecutionStore store;
     @Autowired WorkflowDispatchOutbox outbox;
     @Autowired WorkflowTelemetry telemetry;
+    @Autowired WorkflowActivityProviders providers;
+    @Autowired WorkflowAiActivities ai;
+    @Autowired WorkflowDataActivities data;
+    @Autowired WorkflowConnections connections;
     @Autowired TransactionTemplate transactions;
     @Autowired(required = false) ExecutionJobs worker;
     @Autowired(required = false) WorkflowScheduleJobs scheduler;
@@ -96,6 +100,38 @@ class WorkflowDispatchOutboxTest {
         UUID run = store.manual(owner, workflow);
         assertThat(store.manual(owner, workflow)).isEqualTo(run);
         assertThat(pending(run)).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentTriggersOfOneWorkflowShareOneLiveRunAndNotification() throws Exception {
+        UUID workflow = fixture(WorkflowTrigger.MANUAL).workflow();
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var tasks = new ArrayList<Callable<UUID>>();
+            for (int i = 0; i < 16; i++) tasks.add(() -> store.manual(owner, workflow));
+            var runs = new ArrayList<UUID>();
+            for (var result : threads.invokeAll(tasks)) runs.add(result.get());
+            assertThat(runs).hasSize(16).containsOnly(runs.getFirst());
+            assertThat(pending(runs.getFirst())).isEqualTo(1);
+            assertThat(jdbc.sql("SELECT count(*) FROM workflow_runs WHERE workflow_id = :workflow")
+                    .param("workflow", workflow).query(Long.class).single()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void oneDatabasePollDrainsABoundedBatchOfAvailableRuns() {
+        var runs = new ArrayList<UUID>();
+        for (int i = 0; i < ExecutionJobs.MAX_POLL_BATCH + 2; i++) {
+            runs.add(store.manual(owner, fixture(WorkflowTrigger.MANUAL).workflow()));
+        }
+        var pollingWorker = new ExecutionJobs(store, (call, bearer) -> new HttpActivity.Result(200, "{}", null, false),
+                providers, ai, data, connections, telemetry, 1);
+
+        pollingWorker.runs();
+        assertThat(jdbc.sql("SELECT count(*) FROM workflow_runs WHERE id IN (:runs) AND status = 'SUCCEEDED'")
+                .param("runs", runs).query(Long.class).single()).isEqualTo(ExecutionJobs.MAX_POLL_BATCH);
+        pollingWorker.runs();
+        assertThat(jdbc.sql("SELECT count(*) FROM workflow_runs WHERE id IN (:runs) AND status = 'SUCCEEDED'")
+                .param("runs", runs).query(Long.class).single()).isEqualTo(runs.size());
     }
 
     @Test

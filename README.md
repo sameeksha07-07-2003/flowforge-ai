@@ -137,6 +137,53 @@ Restart the backend, open **Connections**, and save an API bearer token for an H
 - Run the backend integration tests against a **separate test database**, with `FLOWFORGE_TEST_DB_URL`, `FLOWFORGE_TEST_DB_USER`, and `FLOWFORGE_TEST_DB_PASSWORD` set. Use `.\mvnw.cmd test` from `backend`. The tests cover account access, draft versioning, ownership, scheduled and manual execution, both outcomes, retries, cancellation, and resumption. Workflow tests simulate HTTP, OpenAI, and Resend responses.
 - With provider credentials configured, verify live account creation/sign-in through Google and delivery of a reset message to a test inbox.
 
+### Performance and failure recovery
+
+Each worker can drain up to 16 available runs per database poll. It releases and reacquires its fair lock between runs so a waiting RabbitMQ delivery can make progress. The poll interval still applies when the queue is empty or the batch ends. PostgreSQL lease checks and the one-live-run constraint continue to control execution ownership.
+
+The opt-in `WorkflowPerformanceTest` submits 24 concurrent authenticated Run Now requests from three synthetic users. Each workflow executes API Call, Data Process, and Condition. The test uses an in-process HTTP activity fixture with a fixed 100 ms delay, real PostgreSQL transactions, and separate Spring application contexts for API and worker roles. It checks all 72 activities completed successfully with one attempt each and reports HTTP admission latency, queue latency, total completion time, and throughput. These are local measurements with simulated external responses.
+
+| Configuration | Total completion time | Runs/sec | p95 queue delay | p95 end-to-end latency | HTTP p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Database, one worker, original one-run poll | 27.97 s | 0.86 | 26.52 s | 26.69 s | 121 ms |
+| Database, one worker, batch polling | 7.32 s | 3.28 | 6.46 s | 6.66 s | 375 ms |
+| RabbitMQ, one worker | 6.31 s | 3.80 | 5.61 s | 5.80 s | 290 ms |
+| RabbitMQ, two workers | 2.67 s | 8.98 | 2.38 s | 2.57 s | 119 ms |
+| RabbitMQ offline, database fallback | 7.22 s | 3.33 | 6.56 s | 6.79 s | 210 ms |
+
+The original and optimized database measurements were taken in separate local sessions. A repeated RabbitMQ trial finished in 8.98 seconds with one worker and 3.10 seconds with two workers. Each worker claimed exactly 12 of the 24 runs in that trial.
+
+The test also terminated two dedicated child JVMs after their activities started. The survivor recovered the GET with two attempts and a successful result. The POST retained its single attempt and entered Needs Review. Both reached their final state in 20.14 seconds after termination, using normal lease expiry. While the RabbitMQ test container was stopped, all 24 runs completed through database claims and the relay recorded 22 dispatch retries.
+
+To reproduce the measurements on Windows, start Docker Desktop and create the disposable services:
+
+```powershell
+docker run -d --rm --name flowforge-perf-db -p 127.0.0.1:65320:5432 -e POSTGRES_DB=flowforge_ci -e POSTGRES_USER=flowforge_ci -e POSTGRES_PASSWORD=ci-test-only postgres:18
+docker run -d --rm --name flowforge-perf-rabbit -p 127.0.0.1:65322:5672 -e RABBITMQ_DEFAULT_USER=flowforge_ci -e RABBITMQ_DEFAULT_PASS=ci-test-only rabbitmq:4.3-alpine
+$env:FLOWFORGE_TEST_DB_URL='jdbc:postgresql://127.0.0.1:65320/flowforge_ci'
+$env:FLOWFORGE_TEST_DB_USER='flowforge_ci'
+$env:FLOWFORGE_TEST_DB_PASSWORD='ci-test-only'
+$env:FLOWFORGE_TEST_RABBIT_PORT='65322'
+$env:FLOWFORGE_RUN_PERFORMANCE_TESTS='true'
+$env:FLOWFORGE_RUN_FAULT_TESTS='true'
+Remove-Item Env:FLOWFORGE_TEST_BROKER_OFFLINE -ErrorAction SilentlyContinue
+$env:JAVA_TOOL_OPTIONS='-Duser.timezone=UTC'
+Set-Location backend
+.\mvnw.cmd -pl core -am '-Dtest=WorkflowPerformanceTest' test
+```
+
+To test the broker outage, stop the disposable broker and explicitly run the offline scenario:
+
+```powershell
+docker stop flowforge-perf-rabbit
+$env:FLOWFORGE_TEST_BROKER_OFFLINE='true'
+.\mvnw.cmd -pl core -am '-Dtest=WorkflowPerformanceTest#brokerOfflineFallsBackToDatabase' test
+docker stop flowforge-perf-db
+Remove-Item Env:FLOWFORGE_RUN_PERFORMANCE_TESTS,Env:FLOWFORGE_RUN_FAULT_TESTS,Env:FLOWFORGE_TEST_BROKER_OFFLINE -ErrorAction SilentlyContinue
+```
+
+Read the `FLOWFORGE_BENCHMARK` and `FLOWFORGE_FAULT` lines in the test output. The performance and process-failure scenarios are opt-in so routine CI avoids machine-dependent timing assertions. The ordinary integration suite also checks that simultaneous triggers of one workflow share one live run and that each database poll drains a bounded batch.
+
 ## GitHub Actions and release downloads
 
 **FlowForge CI and Delivery** runs on pull requests into `main`, pushes to `main`, and pushes of version tags such as `v0.1.0`. The workflow starts a fresh PostgreSQL database, checks that the database-backed tests actually ran, builds the backend JAR, and type-checks and builds the frontend. It then starts a disposable Docker stack and checks the health endpoint and Dashboard route through Caddy. CI requires no live provider keys.
@@ -215,12 +262,13 @@ Example Prometheus queries:
 | --- | --- |
 | How many run state changes occurred in the last five minutes? | `sum by (status) (increase(flowforge_workflow_transitions_total[5m]))` |
 | What is the 95th percentile activity duration in seconds? | `histogram_quantile(0.95, sum by (le, type) (rate(flowforge_workflow_activity_seconds_bucket[5m])))` |
+| What is the 95th percentile initial wait before a worker claims a run? | `histogram_quantile(0.95, sum by (le, source) (rate(flowforge_workflow_queue_wait_seconds_bucket[5m])))` |
 | How many run claims came from an interrupted worker? | `sum(increase(flowforge_workflow_claims_total{previous_status="RUNNING"}[5m]))` |
 | How often did dispatch need a retry? | `sum(increase(flowforge_workflow_dispatch_seconds_count{outcome="RETRY"}[5m]))` |
 | How many runs are queued or waiting for a retry? | `max by (status) (flowforge_workflow_queue_depth)` |
 | How many dispatch notifications are pending? | `max(flowforge_workflow_outbox_depth)` |
 
-Activity timers count completed attempts, including failed and retryable attempts. Run transition counters count each committed state change, including resumed runs. Queue and outbox gauges report the shared database state across replicas, so use `max` to avoid counting the same rows multiple times. Standard Spring metrics also include HTTP latency, HTTP status codes, JVM memory, and database connection pool usage. Trace and request identifiers are log and trace data, and do not become metric labels.
+Activity timers count completed attempts, including failed and retryable attempts. Run transition counters count each committed state change, including resumed runs. The queue wait histogram measures the first committed claim of a run and distinguishes database and RabbitMQ claim sources. Queue and outbox gauges report the shared database state across replicas, so use `max` to avoid counting the same rows multiple times. Standard Spring metrics also include HTTP latency, HTTP status codes, JVM memory, and database connection pool usage. Trace and request identifiers are log and trace data, and do not become metric labels.
 
 The monitoring configuration exposes Actuator health and Prometheus on port 8081 inside the Docker network. Prometheus and Jaeger dashboards publish only to the host's loopback address. On the ordinary deployment, management HTTP endpoints and trace export are disabled by default. You can opt in to a separate private management port with `FLOWFORGE_MANAGEMENT_PORT=8081`; its default bind address is `127.0.0.1`. Use `FLOWFORGE_TRACE_EXPORT_ENABLED=true` with an internal OTLP HTTP endpoint configured in `FLOWFORGE_TRACE_OTLP_ENDPOINT` to send sampled traces to an approved collector. The default sample rate is 10%; the local monitoring overlay samples all traces for revision and testing. Prometheus retains up to one day of metrics subject to its storage limit, and the local Jaeger instance stores traces in memory.
 

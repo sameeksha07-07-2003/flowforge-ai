@@ -60,9 +60,12 @@ class WorkflowTelemetry {
         });
     }
 
-    void claimed(UUID run, String previousStatus, String traceparent, String source) {
+    void claimed(UUID run, String previousStatus, String traceparent, String source, Duration queueWait) {
         afterCommit(() -> {
             meters.counter("flowforge.workflow.claims", "previous_status", previousStatus, "source", source).increment();
+            if (queueWait != null && !queueWait.isNegative()) {
+                meters.timer("flowforge.workflow.queue.wait", "source", source).record(queueWait);
+            }
             LOG.atInfo().addKeyValue("workflowRunId", run)
                     .addKeyValue("workflowTraceId", Span.fromContext(restored(traceparent)).getSpanContext().getTraceId())
                     .addKeyValue("previousStatus", previousStatus).addKeyValue("source", source).log("Workflow claimed");

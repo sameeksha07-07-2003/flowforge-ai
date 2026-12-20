@@ -2,6 +2,7 @@ package com.flowforgeai.workflow;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -126,23 +127,25 @@ class ExecutionStore {
         UUID token = UUID.randomUUID();
         var statement = jdbc.sql("""
                 WITH candidate AS (
-                    SELECT id, status FROM workflow_runs
+                    SELECT id, status, started_at FROM workflow_runs
                     WHERE %s
                     ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
                 ), claimed AS (
                     UPDATE workflow_runs r SET status = 'RUNNING', started_at = coalesce(r.started_at, :now),
                         next_attempt_at = NULL, lease_until = :lease, lease_token = :token
                     FROM candidate WHERE r.id = candidate.id
-                    RETURNING r.id, r.workflow_id, r.version, r.traceparent, candidate.status AS previous_status
+                    RETURNING r.id, r.workflow_id, r.version, r.traceparent, r.created_at,
+                        candidate.status AS previous_status, candidate.started_at IS NULL AS first_start
                 )
-                SELECT c.id, c.previous_status, c.traceparent, v.definition::text, w.owner_id FROM claimed c
+                SELECT c.id, c.previous_status, c.traceparent, c.created_at, c.first_start, v.definition::text, w.owner_id FROM claimed c
                 JOIN workflow_versions v ON v.workflow_id = c.workflow_id AND v.version = c.version
                 JOIN workflows w ON w.id = c.workflow_id
                 """.formatted(eligible)).param("now", timestamp(now)).param("lease", timestamp(now.plusSeconds(LEASE_SECONDS)))
                 .param("token", token);
         if (runId != null) statement.param("run", runId);
         var claim = statement.query((rs, row) -> new Claim(new Job(rs.getObject("id", UUID.class), token, rs.getObject("owner_id", UUID.class),
-                        definition(rs.getString("definition")), rs.getString("traceparent")), rs.getString("previous_status"))).optional();
+                        definition(rs.getString("definition")), rs.getString("traceparent")), rs.getString("previous_status"),
+                        rs.getBoolean("first_start") ? Duration.between(instant(rs, "created_at"), now) : null)).optional();
         return claim.flatMap(picked -> {
             Job job = picked.job();
             if (job.traceparent() == null) {
@@ -154,7 +157,8 @@ class ExecutionStore {
                     job = new Job(job.id(), job.token(), job.owner(), job.definition(), parent);
                 }
             }
-            telemetry.claimed(job.id(), picked.previousStatus(), job.traceparent(), runId == null ? "DATABASE" : "RABBITMQ");
+            telemetry.claimed(job.id(), picked.previousStatus(), job.traceparent(),
+                    runId == null ? "DATABASE" : "RABBITMQ", picked.queueWait());
             if ("RUNNING".equals(picked.previousStatus())) {
                 try (var trace = telemetry.start("workflow.recover", WorkflowTelemetry.restored(job.traceparent()), job.id())) {
                     boolean recovered = recover(job, now);
@@ -393,7 +397,7 @@ class ExecutionStore {
 
     record Job(UUID id, UUID token, UUID owner, WorkflowDefinition definition, String traceparent) {}
     record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail, Instant retryAt) {}
-    private record Claim(Job job, String previousStatus) {}
+    private record Claim(Job job, String previousStatus, Duration queueWait) {}
     private record CanceledRun(UUID id, String traceparent) {}
     private record RunState(String status, String traceparent) {}
     private record Active(Integer version) {}
