@@ -36,7 +36,7 @@ class WorkflowAudit {
                 ExecutionStore.instant(rs, "occurred_at"))).list();
     }
 
-    enum Action { ACTIVATED, SCHEDULE_PAUSED, SCHEDULE_RESUMED }
+    enum Action { ACTIVATED, SCHEDULE_PAUSED, SCHEDULE_RESUMED, VERSION_RESTORED }
 
     record Event(long id, String workflowName, int version, String actorName, Action action, Instant occurredAt) {}
 }

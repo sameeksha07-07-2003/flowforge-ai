@@ -6,6 +6,8 @@ Module 2 adds the protected workspace. Open **My Workflows** after signing in to
 
 Module 3 adds the **Visual Workflow Builder**. Use **Open Builder** in My Workflows to add, configure, and connect steps. Save a draft to persist its steps and positions. Validation checks required configuration and graph structure. Activating a valid saved draft creates a new approved version. Later edits stay in the draft until the next activation.
 
+In the builder, open **Version History** to browse and preview previously activated versions. Choose **Restore to draft**, then confirm to save that version’s activities, dependencies, layout, and trigger settings as the current draft. FlowForge checks the draft revision before replacing it and records the restored version in the audit history. The existing active workflow and its schedule keep running until you validate and activate the restored draft. Activation creates a new numbered version, while earlier executions retain their original approved definitions.
+
 Module 4 adds **Executions**. Drag an activity’s green **Success** or red **Failure** handle to a downstream activity. Select an arrow and use **Remove connection** or press **Delete** to remove the connection. Select a card and use its trash button or press **Delete** to remove that activity and its connections. A published version can run on demand with **Run Now**, or on a daily or weekly schedule set in **Trigger Settings**. Execution History shows stored run statuses, and Run Details shows the approved graph, outputs, and attempts.
 
 ## Run locally on Windows
@@ -111,7 +113,7 @@ Connect activities to the True and False arrows, save and validate the draft, ac
 
 ## Dashboard
 
-The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
+The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, restored a version to draft, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
 
 ## Create with AI
 

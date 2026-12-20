@@ -739,6 +739,76 @@ class ExecutionAccessTest {
     }
 
     @Test
+    void restoresAnOlderVersionAsADraftWithoutChangingTheActiveRunOrSchedule() throws Exception {
+        var owner = authenticated("Version History Owner");
+        var other = authenticated("Other Version History User");
+        UUID workflow = UUID.fromString(owner.json("POST", "/api/workflows", Map.of("name", "Version history"), 201).path("id").asText());
+        String resource = "/api/workflows/" + workflow;
+        String versions = resource + "/versions";
+        assertThat(owner.json("GET", versions, null, 200).path("items").size()).isZero();
+        assertThat(new Browser().request("GET", versions, null, null).statusCode()).isEqualTo(401);
+        assertThat(other.request("GET", versions, null, null).statusCode()).isEqualTo(404);
+
+        UUID step = UUID.randomUUID();
+        String time = ZonedDateTime.now(ZoneId.of("UTC")).plusHours(2).format(DateTimeFormatter.ofPattern("HH:mm"));
+        var firstDefinition = Map.of("nodes", List.of(apiStep(step, "Original step", FIRST_POST, 30, 40)),
+                "edges", List.of(), "trigger", Map.of("mode", "SCHEDULED", "frequency", "DAILY", "time", time, "timeZone", "UTC"));
+        var secondDefinition = Map.of("nodes", List.of(apiStep(step, "Updated step", MISSING_POST, 300, 140)), "edges", List.of());
+        var firstRun = saveActivateAndRun(owner, resource, 0, firstDefinition, "SUCCEEDED");
+        var secondRun = saveActivateAndRun(owner, resource, 1, secondDefinition, "FAILED");
+        assertThat(firstRun.path("run").path("version").asInt()).isEqualTo(1);
+        assertThat(secondRun.path("run").path("version").asInt()).isEqualTo(2);
+
+        var firstPage = owner.json("GET", versions + "?size=1", null, 200);
+        assertThat(firstPage.path("items").size()).isEqualTo(1);
+        assertThat(firstPage.path("items").get(0).path("version").asInt()).isEqualTo(2);
+        assertThat(firstPage.path("items").get(0).path("active").asBoolean()).isTrue();
+        assertThat(firstPage.path("items").get(0).path("steps").asInt()).isEqualTo(1);
+        assertThat(firstPage.path("nextBefore").asInt()).isEqualTo(2);
+        var lastPage = owner.json("GET", versions + "?size=1&before=2", null, 200);
+        assertThat(lastPage.path("items").get(0).path("version").asInt()).isEqualTo(1);
+        assertThat(lastPage.path("items").get(0).path("active").asBoolean()).isFalse();
+        assertThat(lastPage.path("items").get(0).path("triggerMode").asText()).isEqualTo("SCHEDULED");
+        assertThat(lastPage.path("nextBefore").isNull()).isTrue();
+        assertThat(owner.request("GET", versions + "?size=21", null, null).statusCode()).isEqualTo(400);
+        var original = owner.json("GET", versions + "/1", null, 200).path("definition");
+        assertThat(original.path("nodes").get(0).path("config").path("url").asText()).isEqualTo(FIRST_POST);
+        assertThat(other.request("GET", versions + "/1", null, null).statusCode()).isEqualTo(404);
+        assertThat(other.request("POST", versions + "/1/restore", Map.of("revision", 2), null).statusCode()).isEqualTo(404);
+        assertThat(owner.request("POST", versions + "/1/restore", Map.of("revision", 1), null).statusCode()).isEqualTo(409);
+        assertThat(owner.request("POST", versions + "/99/restore", Map.of("revision", 2), null).statusCode()).isEqualTo(404);
+
+        var restored = owner.json("POST", versions + "/1/restore", Map.of("revision", 2), 200);
+        assertThat(restored.path("definition")).isEqualTo(original);
+        assertThat(restored.path("draftRevision").asInt()).isEqualTo(3);
+        assertThat(restored.path("activeVersion").asInt()).isEqualTo(2);
+        assertThat(restored.path("activeRevision").asInt()).isEqualTo(2);
+        assertThat(restored.path("nextRunAt").isNull()).isTrue();
+        assertThat(owner.json("POST", versions + "/1/restore", Map.of("revision", 3), 200).path("draftRevision").asInt()).isEqualTo(3);
+        assertThat(jdbc.sql("""
+                SELECT count(*) FROM workflow_audit_events
+                WHERE workflow_id = :workflow AND action = 'VERSION_RESTORED' AND version = 1
+                """).param("workflow", workflow).query(Long.class).single()).isEqualTo(1);
+        assertThat(owner.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity").get(0).path("action").asText())
+                .isEqualTo("VERSION_RESTORED");
+
+        String stillActive = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(await(owner, stillActive, "FAILED").path("run").path("version").asInt()).isEqualTo(2);
+        var activated = owner.json("POST", resource + "/activate", Map.of("revision", 3), 200);
+        assertThat(activated.path("activeVersion").asInt()).isEqualTo(3);
+        assertThat(activated.path("definition")).isEqualTo(original);
+        assertThat(activated.path("nextRunAt").isString()).isTrue();
+        String rolledBack = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(await(owner, rolledBack, "SUCCEEDED").path("run").path("version").asInt()).isEqualTo(3);
+        var past = owner.json("GET", "/api/executions/" + secondRun.path("run").path("id").asText(), null, 200);
+        assertThat(past.path("definition")).isEqualTo(secondRun.path("definition"));
+        assertThat(owner.json("GET", versions + "/1", null, 200).path("definition")).isEqualTo(original);
+        assertThat(owner.json("GET", versions, null, 200).path("items").size()).isEqualTo(3);
+        owner.json("DELETE", resource, null, 204);
+        assertThat(owner.request("GET", versions, null, null).statusCode()).isEqualTo(404);
+    }
+
+    @Test
     void aiCreatesAnEditableManualDraftAndRejectsAnInvalidGraph() throws Exception {
         providerRequests.clear();
         var owner = authenticated("AI Draft Owner");

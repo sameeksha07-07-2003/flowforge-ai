@@ -59,6 +59,13 @@ export type BuilderState = {
   definition: Definition
 }
 
+export type VersionSummary = {
+  version: number; draftRevision: number; activatedAt: string; active: boolean
+  steps: number; connections: number; triggerMode: Trigger['mode']
+}
+export type VersionPage = { items: VersionSummary[]; nextBefore: number | null }
+export type VersionDetails = { version: number; activatedAt: string; definition: Definition }
+
 export const maxSteps = 20
 export const maxAiFields = 10
 export const maxCoordinate = 4000
@@ -74,6 +81,10 @@ export function builderApi(id: string) {
     save: (revision: number, definition: Definition) => apiMutation<BuilderState>(`${path}/draft`, 'PUT', { revision, definition }),
     validate: (definition: Definition) => apiMutation<{ valid: boolean; issues: ApiIssue[]; nextRunAt: string | null }>(`${path}/validate`, 'POST', definition),
     arrange: (definition: Definition) => apiMutation<Definition>(`${path}/layout`, 'POST', definition),
+    versions: (before: number | null, signal: AbortSignal) => apiRequest<VersionPage>(
+      `${path}/versions?size=10${before === null ? '' : `&before=${before}`}`, { signal }),
+    version: (version: number, signal: AbortSignal) => apiRequest<VersionDetails>(`${path}/versions/${version}`, { signal }),
+    restoreVersion: (version: number, revision: number) => apiMutation<BuilderState>(`${path}/versions/${version}/restore`, 'POST', { revision }),
     activate: (revision: number) => apiMutation<BuilderState>(`${path}/activate`, 'POST', { revision }),
     setSchedulePaused: (paused: boolean) => apiMutation<BuilderState>(`${path}/schedule`, 'PUT', { paused }),
     run: () => apiMutation<{ runId: string }>(`${path}/run`, 'POST'),

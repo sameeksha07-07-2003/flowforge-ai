@@ -6,7 +6,8 @@ import { useWorkspace } from '../WorkspaceLayout'
 import { formatTime } from '../executions/executionApi'
 import './dashboard.css'
 
-const actionLabels = { ACTIVATED: 'Version activated', SCHEDULE_PAUSED: 'Schedule paused', SCHEDULE_RESUMED: 'Schedule resumed' } as const
+const actionLabels = { ACTIVATED: 'Version activated', SCHEDULE_PAUSED: 'Schedule paused', SCHEDULE_RESUMED: 'Schedule resumed',
+  VERSION_RESTORED: 'Version restored to draft' } as const
 
 type AuditEvent = { id: number; workflowName: string; version: number; actorName: string; action: keyof typeof actionLabels; occurredAt: string }
 type Dashboard = {

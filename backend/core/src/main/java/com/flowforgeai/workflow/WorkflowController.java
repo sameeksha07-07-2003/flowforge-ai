@@ -104,6 +104,27 @@ class WorkflowController {
         return WorkflowLayout.arrange(definition);
     }
 
+    @GetMapping("/{id}/versions")
+    WorkflowBuilder.VersionPage versions(Authentication authentication, @PathVariable UUID id,
+                                         @RequestParam(required = false) Integer before,
+                                         @RequestParam(defaultValue = "10") int size) {
+        if (size < 1 || size > 20 || before != null && before < 1) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a valid version history page.");
+        }
+        return builder.versions(owner(authentication), id, before, size);
+    }
+
+    @GetMapping("/{id}/versions/{version}")
+    WorkflowBuilder.VersionDetails version(Authentication authentication, @PathVariable UUID id, @PathVariable int version) {
+        return builder.version(owner(authentication), id, version);
+    }
+
+    @PostMapping("/{id}/versions/{version}/restore")
+    BuilderState restoreVersion(Authentication authentication, @PathVariable UUID id, @PathVariable int version,
+                                @Valid @RequestBody Activate form) {
+        return builder.restoreVersion(owner(authentication), id, version, form.revision());
+    }
+
     @PostMapping("/{id}/activate")
     BuilderState activate(Authentication authentication, @PathVariable UUID id, @Valid @RequestBody Activate form) {
         return builder.activate(owner(authentication), id, form.revision());

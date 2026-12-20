@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, CheckCircle2, GripVertical, Layers, Network, Play, Save, Search } from 'lucide-react'
+import { ArrowLeft, CheckCircle2, GripVertical, History, Layers, Network, Play, Save, Search } from 'lucide-react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { AuthError, type ApiIssue } from '../../auth/api'
 import { useWorkspace } from '../WorkspaceLayout'
@@ -7,6 +7,7 @@ import { BuilderCanvas, dragActivity } from './BuilderCanvas'
 import { activityIcons } from './activityIcons'
 import { StepConfiguration } from './StepConfiguration'
 import { formatTriggerTime, TriggerSettings } from './TriggerSettings'
+import { VersionHistoryDialog } from './VersionHistoryDialog'
 import { activityLabels, activityTypes, builderApi, type ActivityType, type BuilderState, type Connection, type Definition, type Edge, type Outcome, manualTrigger, maxCoordinate, maxSteps, outcomeLabel, removeWorkflowEdge, sameEdge, stepName, stepOutcomes } from './builderApi'
 import './builder.css'
 
@@ -67,10 +68,13 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
   const [error, setError] = useState('')
   const [conflict, setConflict] = useState(false)
   const [canvasExpanded, setCanvasExpanded] = useState(false)
+  const [canvasRevision, setCanvasRevision] = useState(0)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [activitySearch, setActivitySearch] = useState('')
   const canvasViewport = useRef<HTMLDivElement>(null)
   const activationDialog = useRef<HTMLDialogElement>(null)
   const activateButton = useRef<HTMLButtonElement>(null)
+  const historyButton = useRef<HTMLButtonElement>(null)
   const selected = typeof selection === 'string' ? selection : null
   const selectedEdge = typeof selection === 'object' ? selection : null
   const selectedStep = definition.nodes.find(step => step.id === selected)
@@ -172,6 +176,27 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
     activateButton.current?.focus()
   }
 
+  function closeHistory() {
+    setHistoryOpen(false)
+    historyButton.current?.focus({ preventScroll: true })
+  }
+
+  function restored(version: number, result: BuilderState) {
+    setSaved(result)
+    setDefinition(result.definition)
+    setSelection(null)
+    setConnecting(null)
+    setIssues([])
+    setError('')
+    setNextPreview(null)
+    setConflict(false)
+    setCanvasRevision(current => current + 1)
+    setNotice(result.activeRevision === result.draftRevision
+      ? `Draft matches Version ${version}. The active version is already up to date.`
+      : `Version ${version} restored to draft. Review and activate to publish a new version.`)
+    closeHistory()
+  }
+
   async function perform(operation: Operation) {
     if (busy) return
     setBusy(operation)
@@ -260,6 +285,10 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
       </div>
       <div className="builder-toolbar-commands">
         <div className="builder-toolbar-actions">
+          <button className="workspace-button workspace-secondary" ref={historyButton} type="button" aria-haspopup="dialog"
+            disabled={!!busy || conflict} onClick={() => setHistoryOpen(true)}>
+            <History size={17} aria-hidden="true" /> Version History
+          </button>
           <TriggerSettings trigger={trigger} disabled={!!busy} onChange={next => change(current => ({ ...current, trigger: next }))} />
           <button className="workspace-button workspace-secondary" type="button" disabled={!!busy || conflict || !dirty} onClick={() => void perform('save')}>
             <Save size={16} aria-hidden="true" /> {busy === 'save' ? 'Saving…' : 'Save Draft'}
@@ -328,7 +357,7 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
           {definition.nodes.length >= maxSteps && <p>20-step limit reached.</p>}
         </div>
       </aside>
-      <BuilderCanvas definition={definition} selected={selected} selectedEdge={selectedEdge} connecting={connecting} invalid={invalid} disabled={!!busy}
+      <BuilderCanvas key={canvasRevision} definition={definition} selected={selected} selectedEdge={selectedEdge} connecting={connecting} invalid={invalid} disabled={!!busy}
         viewport={canvasViewport} expanded={canvasExpanded} onToggleExpanded={() => setCanvasExpanded(current => !current)}
         onArrange={() => perform('arrange')}
         onAdd={addStep} onMove={(id, x, y) => change(current => ({ ...current, nodes: current.nodes.map(step =>
@@ -356,6 +385,13 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
         <button className="workspace-button workspace-primary" type="button" onClick={() => void perform('activate')}>Activate Version {nextVersion}</button>
       </footer>
     </dialog>
+    {historyOpen && <VersionHistoryDialog workflowId={saved.id} revision={saved.draftRevision} dirty={dirty}
+      onClose={closeHistory} onUnauthorized={endSession} onRestored={restored} onConflict={() => {
+        setConflict(true)
+        setNotice('')
+        setError('This draft changed since you opened it. Reload it to continue.')
+        closeHistory()
+      }} />}
   </section>
 }
 
