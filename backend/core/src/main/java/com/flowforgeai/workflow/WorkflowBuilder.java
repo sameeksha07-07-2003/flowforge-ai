@@ -11,6 +11,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -69,6 +70,11 @@ class WorkflowBuilder {
         lockWorkflow(owner, id);
         var saved = load(owner, id);
         checkRevision(revision, saved);
+        return saveDefinition(owner, saved, definition);
+    }
+
+    private BuilderState saveDefinition(UUID owner, BuilderState saved, WorkflowDefinition definition) {
+        UUID id = saved.id();
         ensureValid(definition.structureIssues());
         if (definition.equals(saved.definition())) return saved;
 
@@ -78,11 +84,57 @@ class WorkflowBuilder {
                 ON CONFLICT (workflow_id) DO UPDATE
                 SET revision = EXCLUDED.revision, definition = EXCLUDED.definition
                 """)
-                .param("id", id).param("revision", revision + 1).param("definition", json.writeValueAsString(definition))
+                .param("id", id).param("revision", saved.draftRevision() + 1).param("definition", json.writeValueAsString(definition))
                 .update();
         jdbc.sql("UPDATE workflows SET updated_at = CURRENT_TIMESTAMP WHERE id = :id")
                 .param("id", id).update();
         return load(owner, id);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public VersionPage versions(UUID owner, UUID id, Integer before, int size) {
+        if (!workflows.exists(owner, id)) throw WorkflowController.unavailable();
+        var items = jdbc.sql("""
+                SELECT v.version, v.draft_revision, v.activated_at, w.active_version = v.version AS active,
+                       jsonb_array_length(v.definition -> 'nodes') AS steps,
+                       jsonb_array_length(v.definition -> 'edges') AS connections,
+                       coalesce(v.definition -> 'trigger' ->> 'mode', 'MANUAL') AS trigger_mode
+                FROM workflow_versions v
+                JOIN workflows w ON w.id = v.workflow_id
+                WHERE w.id = :id AND w.owner_id = :owner AND w.deleted_at IS NULL
+                    AND (:before IS NULL OR v.version < :before)
+                ORDER BY v.version DESC LIMIT :limit
+                """).param("id", id).param("owner", owner).param("before", before, java.sql.Types.INTEGER).param("limit", size + 1)
+                .query((rs, row) -> new VersionSummary(rs.getInt("version"), rs.getInt("draft_revision"),
+                        ExecutionStore.instant(rs, "activated_at"), rs.getBoolean("active"),
+                        rs.getInt("steps"), rs.getInt("connections"), WorkflowTrigger.Mode.valueOf(rs.getString("trigger_mode")))).list();
+        Integer nextBefore = items.size() > size ? items.get(size - 1).version() : null;
+        return new VersionPage(List.copyOf(items.subList(0, Math.min(size, items.size()))), nextBefore);
+    }
+
+    VersionDetails version(UUID owner, UUID id, int version) {
+        return jdbc.sql("""
+                SELECT v.version, v.activated_at, v.definition::text
+                FROM workflow_versions v
+                JOIN workflows w ON w.id = v.workflow_id
+                WHERE w.id = :id AND w.owner_id = :owner AND w.deleted_at IS NULL AND v.version = :version
+                """).param("id", id).param("owner", owner).param("version", version)
+                .query((rs, row) -> new VersionDetails(rs.getInt("version"), ExecutionStore.instant(rs, "activated_at"),
+                        json.readValue(rs.getString("definition"), WorkflowDefinition.class))).optional()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Workflow version not found."));
+    }
+
+    @Transactional
+    public BuilderState restoreVersion(UUID owner, UUID id, int version, int revision) {
+        lockWorkflow(owner, id);
+        var saved = load(owner, id);
+        checkRevision(revision, saved);
+        var source = version(owner, id, version);
+        var restored = saveDefinition(owner, saved, source.definition());
+        if (restored.draftRevision() != saved.draftRevision()) {
+            audit.append(id, version, owner, WorkflowAudit.Action.VERSION_RESTORED);
+        }
+        return restored;
     }
 
     @Transactional
@@ -168,6 +220,11 @@ class WorkflowBuilder {
 
     record BuilderState(UUID id, String name, Workflows.Status status, int draftRevision, Integer activeVersion,
                         Integer activeRevision, WorkflowDefinition definition, Instant nextRunAt, String activeTimeZone, boolean schedulePaused) {}
+
+    record VersionSummary(int version, int draftRevision, Instant activatedAt, boolean active,
+                          int steps, int connections, WorkflowTrigger.Mode triggerMode) {}
+    record VersionPage(List<VersionSummary> items, Integer nextBefore) {}
+    record VersionDetails(int version, Instant activatedAt, WorkflowDefinition definition) {}
 
     private record ScheduleState(boolean paused, int version, WorkflowTrigger trigger) {}
 

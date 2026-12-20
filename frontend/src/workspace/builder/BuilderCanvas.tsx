@@ -1,11 +1,14 @@
 import { type DragEvent, type KeyboardEvent, type PointerEvent, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { GripVertical, Maximize2, Minimize2, Minus, Network, Plus, Scan, Trash2 } from 'lucide-react'
+import { GripVertical, Hand, LayoutGrid, Maximize2, Minimize2, Minus, Network, Plus, Scan, Trash2 } from 'lucide-react'
 import { type ActivityType, type Connection, type Definition, type Edge, type Outcome, type Step, activityLabels, activityTypes, maxCoordinate, outcomeLabel, sameEdge, stepName, stepOutcomes, upperOutcome } from './builderApi'
 import { activityIcons } from './activityIcons'
 import { drawWire, pickWire, type Point, wireGeometry } from './wireGeometry'
+import { CanvasMinimap } from './CanvasMinimap'
 
 const nodeWidth = 184
 const nodeMidpoint = 34
+const nodeHeight = nodeMidpoint * 2
+const workspacePadding = 240
 const minZoom = .35
 const maxZoom = 1.5
 const stepDragType = 'application/x-flowforge-step'
@@ -25,6 +28,7 @@ type Props = {
   viewport: RefObject<HTMLDivElement | null>
   expanded: boolean
   onToggleExpanded: () => void
+  onArrange: () => Promise<void>
   onAdd: (type: ActivityType, position: Point) => void
   onMove: (id: string, x: number, y: number) => void
   onSelect: (id: string) => void
@@ -36,40 +40,56 @@ type Props = {
 }
 
 export function BuilderCanvas({ definition, selected, selectedEdge, connecting, invalid, disabled, viewport, expanded, onToggleExpanded,
-  onAdd, onMove, onSelect, onSelectEdge, onConnectFrom, onConnect, onDelete, onDisconnect }: Props) {
+  onArrange, onAdd, onMove, onSelect, onSelectEdge, onConnectFrom, onConnect, onDelete, onDisconnect }: Props) {
   const plane = useRef<HTMLDivElement>(null)
   const lines = useRef<HTMLCanvasElement>(null)
   const removeConnectionButton = useRef<HTMLButtonElement>(null)
-  const drag = useRef<{ id: string; pointer: number; startX: number; startY: number; x: number; y: number }>(null)
+  const drag = useRef<{ id: string; pointer: number; offset: Point }>(null)
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 })
+  const [scroll, setScroll] = useState<Point>({ x: 0, y: 0 })
+  const [extraBounds, setExtraBounds] = useState({ width: 0, height: 0 })
   const [zoom, setZoom] = useState<number>()
   const zoomCenter = useRef<Point | null>(null)
   const [dragScale, setDragScale] = useState<number>()
+  const [panMode, setPanMode] = useState(false)
+  const [panning, setPanning] = useState(false)
+  const pan = useRef<{ pointer: number; start: Point; scroll: Point } | null>(null)
+  const edgeFrame = useRef<number | null>(null)
+  const edgePointer = useRef<{ clientX: number; clientY: number } | null>(null)
+  const previousSelection = useRef<string | null>(null)
   const wire = useRef<{ connection: Connection; pointer: number; start: Point; moved: boolean }>(null)
   const [draggingWire, setDraggingWire] = useState<Connection | null>(null)
   const [cursor, setCursor] = useState<Point | null>(null)
   const [hoveringWire, setHoveringWire] = useState(false)
-  const graphWidth = Math.max(288, ...definition.nodes.map(node => node.x + nodeWidth + 25))
-  const graphHeight = Math.max(260, ...definition.nodes.map(node => node.y + 110))
+  const graphLeft = definition.nodes.length ? Math.max(0, Math.min(...definition.nodes.map(node => node.x - 32))) : 0
+  const graphTop = definition.nodes.length ? Math.max(0, Math.min(...definition.nodes.map(node => node.y - 32))) : 0
+  const graphWidth = Math.max(288, ...definition.nodes.map(node => node.x + nodeWidth + 40))
+  const graphHeight = Math.max(260, ...definition.nodes.map(node => node.y + nodeHeight + 48))
   const fitScale = viewportSize.width && viewportSize.height
-    ? Math.max(minZoom, Math.min(1, viewportSize.width / graphWidth, viewportSize.height / graphHeight)) : 1
+    ? Math.max(minZoom, Math.min(1, viewportSize.width / Math.max(288, graphWidth - graphLeft),
+      viewportSize.height / Math.max(260, graphHeight - graphTop))) : 1
   const scale = dragScale ?? zoom ?? fitScale
   const activeWire = draggingWire ?? connecting
-  const canSelectWire = !disabled && !activeWire && dragScale === undefined
+  const canSelectWire = !disabled && !panMode && !panning && !activeWire && dragScale === undefined
   const source = definition.nodes.find(step => step.id === activeWire?.from)
   const canConnect = !disabled && definition.nodes.length > 1
-  const boundsWidth = Math.max(viewportSize.width, Math.ceil(graphWidth * scale))
-  const boundsHeight = Math.max(viewportSize.height, Math.ceil(graphHeight * scale))
-  const planeWidth = Math.ceil(boundsWidth / scale)
-  const planeHeight = Math.ceil(boundsHeight / scale)
+  const viewWidth = viewportSize.width / scale, viewHeight = viewportSize.height / scale
+  const planeWidth = Math.ceil(Math.max(viewWidth, definition.nodes.length ? Math.min(maxCoordinate + nodeWidth + workspacePadding,
+    Math.max(graphWidth + workspacePadding, viewWidth + workspacePadding, extraBounds.width)) : viewWidth))
+  const planeHeight = Math.ceil(Math.max(viewHeight, definition.nodes.length ? Math.min(maxCoordinate + nodeHeight + workspacePadding,
+    Math.max(graphHeight + workspacePadding, viewHeight + workspacePadding, extraBounds.height)) : viewHeight))
+  const boundsWidth = Math.ceil(planeWidth * scale), boundsHeight = Math.ceil(planeHeight * scale)
+  const lineWidth = Math.min(planeWidth, Math.ceil(Math.max(graphWidth, activeWire && cursor ? cursor.x + 32 : 0)))
+  const lineHeight = Math.min(planeHeight, Math.ceil(Math.max(graphHeight, activeWire && cursor ? cursor.y + 32 : 0)))
   const wires = useMemo(() => {
     const steps = new Map(definition.nodes.map(node => [node.id, node]))
+    const obstacles = definition.nodes.map(node => ({ x: node.x, y: node.y, width: nodeWidth, height: nodeHeight }))
     return definition.edges.flatMap(edge => {
       const from = steps.get(edge.from)
       const to = steps.get(edge.to)
       if (!from || !to) return []
-      const end = { x: to.x, y: to.y + nodeMidpoint + (upperOutcome(edge.outcome) ? -8 : 8) }
-      return [{ edge, from, to, ...wireGeometry(outlet(from, edge.outcome), end) }]
+      const end = { x: to.x, y: to.y + (upperOutcome(edge.outcome) ? 20 : 48) }
+      return [{ edge, from, to, ...wireGeometry(outlet(from, edge.outcome), end, obstacles) }]
     })
   }, [definition.edges, definition.nodes])
   const selectedWire = selectedEdge && wires.find(wire => sameEdge(wire.edge, selectedEdge))
@@ -88,7 +108,7 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
   useEffect(() => {
     const context = lines.current?.getContext('2d')
     if (!context) return
-    context.clearRect(0, 0, planeWidth, planeHeight)
+    context.clearRect(0, 0, lineWidth, lineHeight)
     for (const wire of wires) {
       if (wire !== selectedWire) drawWire(context, wire, wire.edge.outcome)
     }
@@ -96,7 +116,35 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
     if (source && activeWire && cursor) {
       drawWire(context, wireGeometry(outlet(source, activeWire.outcome), cursor), activeWire.outcome, true)
     }
-  }, [wires, selectedWire, planeWidth, planeHeight, activeWire, cursor, source])
+  }, [wires, selectedWire, lineWidth, lineHeight, activeWire, cursor, source])
+
+  useLayoutEffect(() => {
+    const element = viewport.current
+    if (!element || !viewportSize.width || !viewportSize.height || zoom !== undefined) return
+    setZoom(fitScale)
+    element.scrollTo(graphLeft * fitScale, graphTop * fitScale)
+  }, [zoom, fitScale, graphLeft, graphTop, viewportSize, viewport])
+
+  useLayoutEffect(() => {
+    const element = viewport.current
+    if (!element || !viewportSize.width || selected === previousSelection.current) return
+    previousSelection.current = selected
+    const node = definition.nodes.find(step => step.id === selected)
+    if (!node) return
+    const margin = 22
+    const left = node.x * scale, top = node.y * scale
+    const right = (node.x + nodeWidth) * scale, bottom = (node.y + nodeHeight) * scale
+    let x = element.scrollLeft, y = element.scrollTop
+    if (left < x + margin) x = left - margin
+    else if (right > x + element.clientWidth - margin) x = right - element.clientWidth + margin
+    if (top < y + margin) y = top - margin
+    else if (bottom > y + element.clientHeight - margin) y = bottom - element.clientHeight + margin
+    element.scrollTo(x, y)
+  }, [definition.nodes, selected, scale, viewport, viewportSize.width])
+
+  useEffect(() => () => {
+    if (edgeFrame.current !== null) cancelAnimationFrame(edgeFrame.current)
+  }, [])
 
   useLayoutEffect(() => {
     const element = viewport.current
@@ -116,8 +164,54 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
   }
 
   function fitCanvas() {
+    zoomCenter.current = null
+    setExtraBounds({ width: 0, height: 0 })
     setZoom(undefined)
-    viewport.current?.scrollTo(0, 0)
+  }
+
+  function trackScroll() {
+    const element = viewport.current
+    if (!element) return
+    setScroll({ x: element.scrollLeft, y: element.scrollTop })
+    const nearRight = element.scrollWidth - element.clientWidth - element.scrollLeft < 64
+    const nearBottom = element.scrollHeight - element.clientHeight - element.scrollTop < 64
+    if (definition.nodes.length && (nearRight || nearBottom)) {
+      setExtraBounds(current => {
+        const width = nearRight ? Math.max(current.width, Math.min(maxCoordinate + nodeWidth + workspacePadding, planeWidth + 500)) : current.width
+        const height = nearBottom ? Math.max(current.height, Math.min(maxCoordinate + nodeHeight + workspacePadding, planeHeight + 500)) : current.height
+        return width === current.width && height === current.height ? current : { width, height }
+      })
+    }
+  }
+
+  function navigate(position: Point) {
+    viewport.current?.scrollTo(position.x * scale, position.y * scale)
+  }
+
+  function startPan(event: PointerEvent<HTMLDivElement>) {
+    if ((!panMode || event.button !== 0) && event.button !== 1) return
+    if (drag.current || wire.current || !event.isPrimary) return
+    event.preventDefault()
+    event.stopPropagation()
+    const element = event.currentTarget
+    element.setPointerCapture(event.pointerId)
+    pan.current = { pointer: event.pointerId, start: { x: event.clientX, y: event.clientY },
+      scroll: { x: element.scrollLeft, y: element.scrollTop } }
+    setPanning(true)
+  }
+
+  function movePan(event: PointerEvent<HTMLDivElement>) {
+    const current = pan.current
+    if (current?.pointer === event.pointerId) {
+      event.preventDefault()
+      event.currentTarget.scrollTo(current.scroll.x + current.start.x - event.clientX,
+        current.scroll.y + current.start.y - event.clientY)
+    } else if (connecting && !wire.current) setCursor(canvasPoint(event))
+  }
+
+  function endPan() {
+    pan.current = null
+    setPanning(false)
   }
 
   function drop(event: DragEvent<HTMLDivElement>) {
@@ -131,15 +225,50 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
 
   function startMove(event: PointerEvent<HTMLButtonElement>, step: Step) {
     if (disabled || event.button !== 0) return
+    const point = canvasPoint(event)
+    if (!point) return
     event.currentTarget.setPointerCapture(event.pointerId)
-    drag.current = { id: step.id, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, x: step.x, y: step.y }
+    drag.current = { id: step.id, pointer: event.pointerId, offset: { x: point.x - step.x, y: point.y - step.y } }
     setDragScale(scale)
   }
 
   function move(event: PointerEvent<HTMLButtonElement>) {
     const current = drag.current
     if (!current || current.pointer !== event.pointerId || disabled) return
-    onMove(current.id, clamp(current.x + (event.clientX - current.startX) / scale), clamp(current.y + (event.clientY - current.startY) / scale))
+    updateGesture(event)
+    startEdgeScroll(event)
+  }
+
+  function updateGesture(event: { clientX: number; clientY: number }) {
+    const point = canvasPoint(event)
+    if (!point) return
+    const current = drag.current
+    if (current) onMove(current.id, clamp(point.x - current.offset.x), clamp(point.y - current.offset.y))
+    else if (wire.current?.moved) setCursor(point)
+  }
+
+  function stopEdgeScroll() {
+    if (edgeFrame.current !== null) cancelAnimationFrame(edgeFrame.current)
+    edgeFrame.current = null
+    edgePointer.current = null
+  }
+
+  function startEdgeScroll(event: { clientX: number; clientY: number }) {
+    edgePointer.current = { clientX: event.clientX, clientY: event.clientY }
+    if (edgeFrame.current !== null) return
+    function tick() {
+      const element = viewport.current, pointer = edgePointer.current
+      edgeFrame.current = null
+      if (!element || !pointer || (!drag.current && !wire.current?.moved)) return
+      const delta = edgeVelocity(pointer, element.getBoundingClientRect())
+      if (delta.x || delta.y) {
+        const left = element.scrollLeft, top = element.scrollTop
+        element.scrollBy(delta.x, delta.y)
+        if (element.scrollLeft !== left || element.scrollTop !== top) updateGesture(pointer)
+      }
+      edgeFrame.current = requestAnimationFrame(tick)
+    }
+    edgeFrame.current = requestAnimationFrame(tick)
   }
 
   function keyMove(event: KeyboardEvent<HTMLButtonElement>, step: Step) {
@@ -187,13 +316,17 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
       current.moved = true
       setDraggingWire(current.connection)
     }
-    if (current.moved) setCursor(canvasPoint(event))
+    if (current.moved) {
+      setCursor(canvasPoint(event))
+      startEdgeScroll(event)
+    }
   }
 
   function finishWire(event: PointerEvent<HTMLButtonElement>, step: Step) {
     const current = wire.current
     if (!current || current.pointer !== event.pointerId) return
     wire.current = null
+    stopEdgeScroll()
     setDraggingWire(null)
     if (!current.moved) {
       chooseConnection(current.connection, step)
@@ -209,6 +342,7 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
 
   function cancelWire() {
     wire.current = null
+    stopEdgeScroll()
     setDraggingWire(null)
     setCursor(null)
     onConnectFrom(null)
@@ -234,6 +368,16 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
       <h3><Network size={18} aria-hidden="true" /> Canvas</h3>
       <div className="builder-canvas-tools">
         <span>{definition.nodes.length} {definition.nodes.length === 1 ? 'step' : 'steps'} · {definition.edges.length} {definition.edges.length === 1 ? 'connection' : 'connections'}</span>
+        <button className="builder-icon-button builder-canvas-action" type="button"
+          disabled={disabled || !definition.nodes.length || dragScale !== undefined || !!draggingWire || panning}
+          onClick={() => void onArrange().then(fitCanvas)} title="Arrange steps by their dependencies">
+          <LayoutGrid size={15} aria-hidden="true" /> Auto Arrange
+        </button>
+        <button className="builder-icon-button builder-canvas-action" type="button" aria-pressed={panMode}
+          disabled={dragScale !== undefined || !!draggingWire || panning} onClick={() => setPanMode(current => !current)}
+          title="Drag to pan the canvas (middle mouse also pans)">
+          <Hand size={15} aria-hidden="true" /> Pan
+        </button>
         {(expanded || definition.nodes.length > 0) && <button className="builder-icon-button" type="button" disabled={dragScale !== undefined} onClick={onToggleExpanded}
           aria-label={expanded ? 'Restore builder layout' : 'Expand canvas'} title={expanded ? 'Restore builder layout' : 'Expand canvas'}>
           {expanded ? <Minimize2 size={17} aria-hidden="true" /> : <Maximize2 size={17} aria-hidden="true" />}
@@ -249,12 +393,17 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
       <button className="builder-icon-button builder-remove-connection" ref={removeConnectionButton} type="button" aria-keyshortcuts="Delete"
         disabled={!canSelectWire} onClick={removeSelectedConnection}><Trash2 size={16} aria-hidden="true" /> Remove connection</button>
     </div>}
-    <div className="builder-canvas-viewport" ref={viewport} onPointerMove={event => {
-      if (connecting && !wire.current) setCursor(canvasPoint(event))
-    }} onDragOver={event => {
+    <div className="builder-canvas-surface">
+    <div className="builder-canvas-viewport" ref={viewport} data-pan-mode={panMode} data-panning={panning}
+      onScroll={trackScroll} onPointerDownCapture={startPan} onPointerMove={movePan}
+      onLostPointerCapture={event => { if (pan.current?.pointer === event.pointerId) endPan() }}
+      onPointerCancel={event => { if (pan.current?.pointer === event.pointerId) endPan() }} onDragOver={event => {
       if (!disabled && event.dataTransfer.types.includes(stepDragType)) {
         event.preventDefault()
         event.dataTransfer.dropEffect = 'copy'
+        const element = event.currentTarget
+        const delta = edgeVelocity(event, element.getBoundingClientRect())
+        if (delta.x || delta.y) element.scrollBy(delta.x, delta.y)
       }
     }} onDrop={drop}>
       <div className="builder-canvas-bounds" style={{ width: boundsWidth, height: boundsHeight }}>
@@ -267,8 +416,8 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
             onSelectEdge(clickedWire?.edge ?? null)
             if (clickedWire) plane.current?.focus({ preventScroll: true })
           }}>
-          <canvas ref={lines} width={planeWidth} height={planeHeight} aria-hidden="true" />
-          {!definition.nodes.length && <div className="builder-canvas-empty">
+          <canvas ref={lines} width={lineWidth} height={lineHeight} aria-hidden="true" />
+          {!definition.nodes.length && <div className="builder-canvas-empty" style={{ width: viewWidth || undefined, height: viewHeight || undefined }}>
             <span><Network size={27} aria-hidden="true" /></span>
             <strong>Build your workflow</strong>
             <p>{expanded ? 'Restore the builder layout to add an activity.' : 'Add an activity from the Activities panel.'}</p>
@@ -278,7 +427,7 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
             style={{ left: step.x, top: step.y, width: nodeWidth }}>
             <button type="button" className="builder-node-move" aria-label={`Move ${stepName(step)}`} title="Drag or use arrow keys to move"
               disabled={disabled} onPointerDown={event => startMove(event, step)} onPointerMove={move}
-              onLostPointerCapture={() => { drag.current = null; setDragScale(undefined) }} onKeyDown={event => keyMove(event, step)}>
+              onLostPointerCapture={() => { drag.current = null; stopEdgeScroll(); setDragScale(undefined) }} onKeyDown={event => keyMove(event, step)}>
               <GripVertical size={16} aria-hidden="true" />
             </button>
             <button type="button" className="builder-node-select" aria-label={`Select ${stepName(step)}`} title={stepName(step)} aria-pressed={selected === step.id}
@@ -308,16 +457,20 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
         </div>
       </div>
     </div>
+    {!!definition.nodes.length && viewportSize.width > 0 && <CanvasMinimap definition={definition} width={planeWidth} height={planeHeight}
+      nodeWidth={nodeWidth} nodeHeight={nodeHeight} selected={selected}
+      view={{ x: scroll.x / scale, y: scroll.y / scale, width: viewWidth, height: viewHeight }} onNavigate={navigate} />}
+    </div>
     {definition.nodes.length > 0 && <footer className="builder-canvas-footer" aria-label="Canvas zoom">
       <div className="builder-zoom-controls">
         <button className="builder-icon-button" type="button" aria-label="Zoom out" title="Zoom out"
-          disabled={dragScale !== undefined || scale <= minZoom} onClick={() => changeZoom(-.1)}><Minus size={16} aria-hidden="true" /></button>
+          disabled={dragScale !== undefined || !!draggingWire || panning || scale <= minZoom} onClick={() => changeZoom(-.1)}><Minus size={16} aria-hidden="true" /></button>
         <output aria-label="Canvas zoom level">{Math.round(scale * 100)}%</output>
         <button className="builder-icon-button" type="button" aria-label="Zoom in" title="Zoom in"
-          disabled={dragScale !== undefined || scale >= maxZoom} onClick={() => changeZoom(.1)}><Plus size={16} aria-hidden="true" /></button>
+          disabled={dragScale !== undefined || !!draggingWire || panning || scale >= maxZoom} onClick={() => changeZoom(.1)}><Plus size={16} aria-hidden="true" /></button>
       </div>
       <button className="builder-icon-button builder-fit-button" type="button" onClick={fitCanvas}
-        disabled={dragScale !== undefined} title="Fit steps to the canvas"><Scan size={16} aria-hidden="true" /> Fit view</button>
+        disabled={dragScale !== undefined || !!draggingWire || panning} title="Fit steps to the canvas"><Scan size={16} aria-hidden="true" /> Fit view</button>
     </footer>}
   </section>
 }
@@ -328,4 +481,13 @@ function outlet(step: Step, outcome: Outcome): Point {
 
 function clamp(value: number) {
   return Math.min(maxCoordinate, Math.max(0, Math.round(value)))
+}
+
+function edgeVelocity(pointer: { clientX: number; clientY: number }, bounds: DOMRect): Point {
+  function velocity(value: number, start: number, end: number) {
+    if (value < start + 42) return -Math.min(18, (start + 42 - value) / 3)
+    if (value > end - 42) return Math.min(18, (value - end + 42) / 3)
+    return 0
+  }
+  return { x: velocity(pointer.clientX, bounds.left, bounds.right), y: velocity(pointer.clientY, bounds.top, bounds.bottom) }
 }

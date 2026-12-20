@@ -6,9 +6,13 @@ import { useWorkspace } from '../WorkspaceLayout'
 import { formatTime } from '../executions/executionApi'
 import './dashboard.css'
 
-const actionLabels = { ACTIVATED: 'Version activated', SCHEDULE_PAUSED: 'Schedule paused', SCHEDULE_RESUMED: 'Schedule resumed' } as const
+const actionLabels = { ACTIVATED: 'Version activated', SCHEDULE_PAUSED: 'Schedule paused', SCHEDULE_RESUMED: 'Schedule resumed',
+  VERSION_RESTORED: 'Version restored to draft', CONNECTION_CREATED: 'Connection created', CONNECTION_KEY_ROTATED: 'Connection key rotated',
+  CONNECTION_DELETED: 'Connection deleted', RUN_RESUMED: 'Run resumed', RUN_CANCEL_REQUESTED: 'Cancellation requested',
+  RUN_CANCELED: 'Run canceled' } as const
 
-type AuditEvent = { id: number; workflowName: string; version: number; actorName: string; action: keyof typeof actionLabels; occurredAt: string }
+type AuditEvent = { id: number; workflowName: string | null; version: number | null; connectionName: string | null;
+  actorName: string; action: keyof typeof actionLabels; occurredAt: string; runId: string | null }
 type Dashboard = {
   metrics: { total: number; succeeded: number; failed: number; needsReview: number; averageDurationMs: number | null }
   recentActivity: AuditEvent[]
@@ -70,16 +74,17 @@ export function DashboardHome() {
         </dl>
       </section>
       <section className="flow-dashboard-section" aria-labelledby="dashboard-audit">
-        <h3 id="dashboard-audit">Recent workflow activity</h3>
+        <h3 id="dashboard-audit">Recent activity</h3>
         {dashboard.recentActivity.length ? <div className="execution-history flow-dashboard-audit" role="region" aria-label="Workflow audit log" tabIndex={0}>
           <table className="execution-table">
-            <thead><tr><th scope="col">Action</th><th scope="col">Workflow</th><th scope="col">Version</th><th scope="col">Changed by</th><th scope="col">Time</th></tr></thead>
+            <thead><tr><th scope="col">Action</th><th scope="col">Resource</th><th scope="col">Version</th><th scope="col">Changed by</th><th scope="col">Time</th></tr></thead>
             <tbody>{dashboard.recentActivity.map(event => <tr key={event.id}>
-              <td>{actionLabels[event.action]}</td><td><strong>{event.workflowName}</strong></td><td>{event.version}</td>
+              <td>{actionLabels[event.action]}</td><td><strong>{event.workflowName ?? event.connectionName}</strong>
+                {event.runId && <Link className="flow-dashboard-run-link" to={`/executions/${event.runId}`}>View run</Link>}</td><td>{event.version ?? '—'}</td>
               <td>{event.actorName}</td><td><time dateTime={event.occurredAt}>{formatTime(event.occurredAt)}</time></td>
             </tr>)}</tbody>
           </table>
-        </div> : <p className="flow-dashboard-empty">Activations and schedule changes will appear here.</p>}
+        </div> : <p className="flow-dashboard-empty">Workflow, connection and execution changes will appear here.</p>}
       </section>
     </>}
   </div>

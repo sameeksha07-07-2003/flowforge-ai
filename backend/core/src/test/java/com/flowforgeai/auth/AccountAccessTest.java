@@ -12,13 +12,17 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -50,6 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "flowforge.workflow.jobs-enabled=false",
+        "server.forward-headers-strategy=framework", "flowforge.auth.trusted-client-proxies=",
         "flowforge.auth.secure-cookies=false", "flowforge.auth.policy-version=test-version",
         "flowforge.auth.google-client-id=test-google-client", "flowforge.auth.google-client-secret=test-google-secret",
         "flowforge.auth.public-origin=http://localhost:5173", "flowforge.auth.resend-api-key=test-resend-key",
@@ -67,12 +72,143 @@ class AccountAccessTest {
     @Autowired SessionRepository<? extends Session> sessionRepository;
     @Autowired BlockingQueue<ResetEmail> resetEmails;
     @Autowired JdbcClient jdbc;
+    @Autowired RequestLimits limits;
+
+    @BeforeEach
+    void clearRateLimits() {
+        jdbc.sql("DELETE FROM request_rate_limits").update();
+    }
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", () -> System.getenv("FLOWFORGE_TEST_DB_URL"));
         registry.add("spring.datasource.username", () -> System.getenv("FLOWFORGE_TEST_DB_USER"));
         registry.add("spring.datasource.password", () -> System.getenv("FLOWFORGE_TEST_DB_PASSWORD"));
+    }
+
+    @Test
+    void sharedDatabaseAdmitsExactlyTheBudgetAcrossCompetingLimiters() throws Exception {
+        var secondReplica = new RequestLimits(jdbc);
+        var policy = RequestLimits.Policy.LOGIN_ACCOUNT;
+        String subject = uniqueEmail();
+        List<Callable<Integer>> requests = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            RequestLimits replica = i % 2 == 0 ? limits : secondReplica;
+            requests.add(() -> replica.acquire(policy, subject));
+        }
+        try (var pool = Executors.newFixedThreadPool(16)) {
+            var decisions = new ArrayList<Integer>();
+            for (var future : pool.invokeAll(requests)) decisions.add(future.get());
+            assertThat(decisions.stream().filter(wait -> wait == 0).count()).isEqualTo(policy.maximum);
+            assertThat(decisions.stream().filter(wait -> wait != 0).toList())
+                    .allSatisfy(wait -> assertThat(wait).isBetween(1, policy.windowSeconds));
+        }
+        assertThat(jdbc.sql("SELECT used FROM request_rate_limits WHERE policy = 'LOGIN_ACCOUNT'")
+                .query(Integer.class).single()).isEqualTo(policy.maximum);
+        // Another subject and another policy have independent budgets.
+        assertThat(secondReplica.acquire(policy, uniqueEmail())).isZero();
+        assertThat(secondReplica.acquire(RequestLimits.Policy.RESET_ACCOUNT, subject)).isZero();
+        jdbc.sql("UPDATE request_rate_limits SET expires_at = CURRENT_TIMESTAMP - interval '1 second' WHERE policy = 'LOGIN_ACCOUNT'").update();
+        limits.removeExpired();
+        assertThat(jdbc.sql("SELECT policy FROM request_rate_limits").query(String.class).list()).containsExactly("RESET_ACCOUNT");
+        assertThat(secondReplica.acquire(policy, subject)).isZero();
+    }
+
+    @Test
+    void expiredWindowResetsEvenBeforeCleanup() {
+        String subject = uniqueEmail();
+        var policy = RequestLimits.Policy.RESET_ACCOUNT;
+        for (int i = 0; i < policy.maximum; i++) assertThat(limits.acquire(policy, subject)).isZero();
+        assertThat(limits.acquire(policy, subject)).isPositive();
+        jdbc.sql("UPDATE request_rate_limits SET expires_at = CURRENT_TIMESTAMP - interval '1 second' WHERE policy = 'RESET_ACCOUNT'").update();
+        assertThat(new RequestLimits(jdbc).acquire(policy, subject)).isZero();
+        assertThat(jdbc.sql("SELECT used FROM request_rate_limits WHERE policy = 'RESET_ACCOUNT'").query(Integer.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    void loginLimitUsesNormalizedAccountAcrossSessionsAndProvidesRetryAfter() throws Exception {
+        Browser first = new Browser();
+        Browser second = new Browser();
+        String email = uniqueEmail();
+        assertThat(first.post("/signup", signup(email, PASSWORD, true), true).statusCode()).isEqualTo(201);
+        for (int i = 0; i < RequestLimits.Policy.LOGIN_ACCOUNT.maximum; i++) {
+            Browser browser = i % 2 == 0 ? first : second;
+            String attemptEmail = i % 2 == 0 ? email : " " + email.toUpperCase(java.util.Locale.ROOT) + " ";
+            assertThat(browser.login(attemptEmail, "wrong").statusCode()).isEqualTo(401);
+        }
+        var denied = second.login(email, PASSWORD);
+        assertThat(denied.statusCode()).isEqualTo(429);
+        assertThat(Integer.parseInt(denied.headers().firstValue("Retry-After").orElseThrow())).isBetween(1, 300);
+        assertThat(denied.body()).contains("Too many requests");
+        assertThat(second.get("/me").statusCode()).isEqualTo(401);
+        String anotherEmail = uniqueEmail();
+        assertThat(second.post("/signup", signup(anotherEmail, PASSWORD, true), true).statusCode()).isEqualTo(201);
+        assertThat(second.login(anotherEmail, PASSWORD).statusCode()).isEqualTo(204);
+        jdbc.sql("UPDATE request_rate_limits SET expires_at = CURRENT_TIMESTAMP - interval '1 second' WHERE policy = 'LOGIN_ACCOUNT'").update();
+        assertThat(first.login(email, PASSWORD).statusCode()).isEqualTo(204);
+    }
+
+    @Test
+    void forwardedHeadersCannotBypassTheLoginIpBudget() throws Exception {
+        var policy = RequestLimits.Policy.LOGIN_IP;
+        for (int i = 0; i < policy.maximum; i++) assertThat(limits.acquire(policy, "127.0.0.1")).isZero();
+        Browser browser = new Browser();
+        for (int i = 1; i <= 3; i++) {
+            String spoofed = "198.51.100." + i;
+            var denied = browser.login(uniqueEmail(), "wrong", Map.of("Forwarded", "for=" + spoofed,
+                    "X-Real-IP", spoofed, "X-Forwarded-For", spoofed));
+            assertThat(denied.statusCode()).isEqualTo(429);
+        }
+        assertThat(jdbc.sql("SELECT count(*) FROM request_rate_limits WHERE policy = 'LOGIN_ACCOUNT'").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void expensiveWorkspaceRequestsHaveAccountScopedBudgetsAndNoSideEffectsWhenLimited() throws Exception {
+        Browser owner = new Browser();
+        Browser other = new Browser();
+        String email = uniqueEmail();
+        String otherEmail = uniqueEmail();
+        assertThat(owner.post("/signup", signup(email, PASSWORD, true), true).statusCode()).isEqualTo(201);
+        assertThat(other.post("/signup", signup(otherEmail, PASSWORD, true), true).statusCode()).isEqualTo(201);
+        assertThat(owner.login(email, PASSWORD).statusCode()).isEqualTo(204);
+        assertThat(other.login(otherEmail, PASSWORD).statusCode()).isEqualTo(204);
+        String subject = accounts.byEmail(email).orElseThrow().id().toString();
+        for (var policy : List.of(RequestLimits.Policy.AI_DRAFT, RequestLimits.Policy.WORKFLOW_CREATE, RequestLimits.Policy.EXECUTION_START)) {
+            for (int i = 0; i < policy.maximum; i++) assertThat(limits.acquire(policy, subject)).isZero();
+        }
+
+        var draft = owner.api("POST", "/api/workflows/ai-draft", Map.of("prompt", "Create a workflow"), true);
+        assertThat(draft.statusCode()).isEqualTo(429);
+        assertThat(draft.headers().firstValue("Retry-After")).isPresent();
+        assertThat(owner.api("POST", "/api/workflows", Map.of("name", "Blocked"), true).statusCode()).isEqualTo(429);
+        assertThat(owner.api("POST", "/api/workflows/" + UUID.randomUUID() + "/run", null, true).statusCode()).isEqualTo(429);
+        assertThat(owner.api("POST", "/api/executions/" + UUID.randomUUID() + "/resume", Map.of("stepId", UUID.randomUUID()), true).statusCode()).isEqualTo(429);
+        assertThat(jdbc.sql("SELECT count(*) FROM workflows WHERE owner_id = :id").param("id", UUID.fromString(subject))
+                .query(Long.class).single()).isZero();
+        assertThat(owner.api("GET", "/api/workflows", null, false).statusCode()).isEqualTo(200);
+        assertThat(other.api("POST", "/api/workflows", Map.of("name", "Allowed"), true).statusCode()).isEqualTo(201);
+        assertThat(other.api("POST", "/api/workflows/ai-draft", Map.of("prompt", ""), true).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void throttledRecoveryEmailDoesNotRevealWhetherTheAccountExists() throws Exception {
+        Browser browser = new Browser();
+        String email = uniqueEmail();
+        String unknown = uniqueEmail();
+        assertThat(browser.post("/signup", signup(email, PASSWORD, true), true).statusCode()).isEqualTo(201);
+        for (String subject : List.of(email, unknown)) {
+            for (int i = 0; i < RequestLimits.Policy.RESET_ACCOUNT.maximum; i++) {
+                assertThat(limits.acquire(RequestLimits.Policy.RESET_ACCOUNT, subject)).isZero();
+            }
+        }
+        var existing = browser.post("/forgot-password", Map.of("email", email), true);
+        var missing = browser.post("/forgot-password", Map.of("email", unknown), true);
+        assertThat(existing.statusCode()).isEqualTo(202);
+        assertThat(missing.statusCode()).isEqualTo(202);
+        assertThat(existing.body()).isEqualTo(missing.body());
+        assertThat(existing.headers().firstValue("Retry-After")).isEmpty();
+        assertThat(missing.headers().firstValue("Retry-After")).isEmpty();
+        assertThat(resetEmails.poll(500, TimeUnit.MILLISECONDS)).isNull();
     }
 
     @Test
@@ -442,9 +578,13 @@ class AccountAccessTest {
         }
 
         HttpResponse<String> login(String email, String password) throws Exception {
+            return login(email, password, Map.of());
+        }
+
+        HttpResponse<String> login(String email, String password, Map<String, String> headers) throws Exception {
             String form = "email=" + URLEncoder.encode(email, StandardCharsets.UTF_8)
                     + "&password=" + URLEncoder.encode(password, StandardCharsets.UTF_8);
-            return send("/login", form, "application/x-www-form-urlencoded", true);
+            return send("POST", "/api/auth/login", form, "application/x-www-form-urlencoded", true, headers);
         }
 
         private HttpResponse<String> send(String path, String body, String contentType, boolean csrf) throws Exception {
@@ -456,7 +596,13 @@ class AccountAccessTest {
         }
 
         private HttpResponse<String> send(String method, String path, String body, String contentType, boolean csrf) throws Exception {
+            return send(method, path, body, contentType, csrf, Map.of());
+        }
+
+        private HttpResponse<String> send(String method, String path, String body, String contentType, boolean csrf,
+                                          Map<String, String> headers) throws Exception {
             var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path));
+            headers.forEach(builder::header);
             if (body != null) builder.header("Content-Type", contentType);
             builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
             if (csrf) {

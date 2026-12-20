@@ -13,3 +13,4 @@
 .flow-dashboard-audit .execution-table { min-width: 540px; }
 .flow-dashboard-audit time { white-space: nowrap; }
 .flow-dashboard-empty { margin: 0; padding: 17px; border: 1px solid var(--workspace-line); border-radius: 11px; color: var(--workspace-muted); }
+.flow-dashboard-run-link { display: block; width: fit-content; margin-top: 4px; font-size: 12px; }

@@ -35,6 +35,7 @@ jobs:
         env:
           RABBITMQ_DEFAULT_USER: flowforge_ci
           RABBITMQ_DEFAULT_PASS: ci-test-only
+          RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '-rabbit dead_letter_worker_publisher_confirm_timeout 2000'
         ports:
           - 5672/tcp
         options: >-
@@ -71,7 +72,7 @@ jobs:
           from xml.etree import ElementTree
 
           for suite in ("com.flowforgeai.auth.AccountAccessTest", "com.flowforgeai.workflow.ExecutionAccessTest",
-                        "com.flowforgeai.workflow.RabbitWorkflowTest"):
+                        "com.flowforgeai.workflow.RabbitWorkflowTest", "com.flowforgeai.workflow.WorkflowDispatchOutboxTest"):
               report = Path(f"TEST-{suite}.xml")
               if not report.is_file():
                   raise SystemExit(f"Missing test report for {suite}")
@@ -81,6 +82,13 @@ jobs:
                   raise SystemExit(f"No tests ran in {suite}")
               print(f"{suite}: {executed} tests ran")
           PY
+
+      - name: Upload backend coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowforge-backend-coverage
+          path: backend/core/target/site/jacoco/
+          if-no-files-found: error
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v6
@@ -107,16 +115,24 @@ jobs:
       - name: Check the optional worker and Ollama deployment profiles
         run: docker compose --env-file deploy.env.example -f compose.deploy.yaml --profile worker --profile ollama config --quiet
 
-      - name: Start a separate Docker worker and check its RabbitMQ consumer
+      - name: Check the optional monitoring deployment
+        run: docker compose --env-file deploy.env.example -f compose.deploy.yaml -f compose.observability.yaml --profile worker config --quiet
+
+      - name: Start two API replicas, a scheduler, and two Docker workers
         env:
           FLOWFORGE_WORKFLOW_JOBS_ENABLED: 'false'
+          FLOWFORGE_WORKFLOW_SCHEDULER_ENABLED: 'false'
           FLOWFORGE_WORKFLOW_RABBIT_ENABLED: 'true'
           RABBITMQ_PASSWORD: ci-docker-rabbit-only
         run: |
           compose=(docker compose --project-name flowforge-ci-smoke --env-file deploy.env.example -f compose.deploy.yaml --profile worker)
-          "${compose[@]}" up -d --build
-          for attempt in {1..20}; do
-            if "${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -F 'flowforge.workflow.ready'; then
+          "${compose[@]}" up -d --build --scale core=2 --scale worker=2
+          for attempt in {1..35}; do
+            consumers=$("${compose[@]}" exec -T rabbitmq rabbitmqctl -q list_consumers | grep -cF 'flowforge.workflow.ready.v2' || true)
+            if [[ "$consumers" -ge 2 ]] && \
+              "${compose[@]}" exec -T --index 1 core wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"' && \
+              "${compose[@]}" exec -T --index 2 core wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"' && \
+              "${compose[@]}" exec -T scheduler wget -qO- http://127.0.0.1:8080/api/health | grep -F '"UP"'; then
               exit 0
             fi
             sleep 2

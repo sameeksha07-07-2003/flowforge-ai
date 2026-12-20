@@ -1,6 +1,5 @@
 package com.flowforgeai.auth;
 
-import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -12,6 +11,7 @@ import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -35,11 +35,11 @@ class AuthController {
 
     private final AuthService auth;
     private final AuthProperties properties;
-    private final AuthLimits limits;
+    private final RequestLimits limits;
     private final PasswordRecovery recovery;
     private final GoogleAccess google;
 
-    AuthController(AuthService auth, AuthProperties properties, AuthLimits limits,
+    AuthController(AuthService auth, AuthProperties properties, RequestLimits limits,
                    PasswordRecovery recovery, GoogleAccess google) {
         this.auth = auth;
         this.properties = properties;
@@ -67,41 +67,40 @@ class AuthController {
     }
 
     @PostMapping("/signup")
-    ResponseEntity<Void> signUp(@Valid @RequestBody SignUp form, HttpServletRequest request) {
-        rateLimit("signup", request, 15);
+    ResponseEntity<Void> signUp(@Valid @RequestBody SignUp form) {
         auth.signUp(form.fullName(), form.email(), form.password(), form.policyVersion(), form.termsAccepted());
         return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
     @PostMapping("/google/start")
     Map<String, String> google(@Valid @RequestBody GoogleStart form, HttpServletRequest request) {
-        rateLimit("google", request, 30);
         return Map.of("redirectTo", google.prepare(request, form.policyVersion(), form.termsAccepted(), form.signup()));
     }
 
     @PostMapping("/google/complete")
     ResponseEntity<Void> completeGoogleSignup(@Valid @RequestBody GoogleConsent form, HttpServletRequest request,
                                               HttpServletResponse response) {
-        rateLimit("google", request, 30);
         google.completeSignup(request, response, form.policyVersion(), form.termsAccepted());
         return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/forgot-password")
-    ResponseEntity<Void> forgotPassword(@Valid @RequestBody ForgotPassword form, HttpServletRequest request) {
+    ResponseEntity<Void> forgotPassword(@Valid @RequestBody ForgotPassword form) {
         if (!properties.passwordResetEnabled()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Password recovery is not configured yet.");
         }
-        rateLimit("forgot", request, 20);
-        if (limits.allow("reset-account:" + AuthService.normalizeEmail(form.email()), 3, Duration.ofMinutes(15))) {
-            recovery.request(form.email());
+        try {
+            if (limits.acquire(RequestLimits.Policy.RESET_ACCOUNT, AuthService.normalizeEmail(form.email())) == 0) {
+                recovery.request(form.email());
+            }
+        } catch (DataAccessException unavailable) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Password recovery is temporarily unavailable.");
         }
         return ResponseEntity.accepted().build();
     }
 
     @PostMapping("/reset-password")
-    ResponseEntity<Void> resetPassword(@Valid @RequestBody ResetPassword form, HttpServletRequest request) {
-        rateLimit("reset", request, 20);
+    ResponseEntity<Void> resetPassword(@Valid @RequestBody ResetPassword form) {
         auth.resetPassword(form.token(), form.password());
         return ResponseEntity.noContent().build();
     }
@@ -117,12 +116,6 @@ class AuthController {
         var fields = new LinkedHashMap<String, String>();
         ex.getBindingResult().getFieldErrors().forEach(error -> fields.putIfAbsent(error.getField(), error.getDefaultMessage()));
         return ResponseEntity.badRequest().body(Map.of("message", "Check the highlighted fields.", "fields", fields));
-    }
-
-    private void rateLimit(String action, HttpServletRequest request, int maximum) {
-        if (!limits.allow(action + "-ip:" + request.getRemoteAddr(), maximum, Duration.ofMinutes(5))) {
-            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "Too many attempts. Try again in a few minutes.");
-        }
     }
 
     record AuthOptions(boolean googleEnabled, boolean passwordResetEnabled, String policyVersion,

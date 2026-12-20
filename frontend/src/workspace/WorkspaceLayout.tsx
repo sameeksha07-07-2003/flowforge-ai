@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search, Settings } from 'lucide-react'
+import { ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search } from 'lucide-react'
 import { Link, Navigate, NavLink, Outlet, useLocation, useOutletContext, useSearchParams } from 'react-router-dom'
 import { AuthError, type Account, authApi } from '../auth/api'
 import { Wordmark } from '../auth/AuthLayout'
@@ -49,7 +49,6 @@ export function WorkspaceLayout() {
         <NavLink to="/workflows"><Network />My Workflows</NavLink>
         <NavLink to="/executions"><CirclePlay />Executions</NavLink>
         <NavLink to="/connections"><Plug />Connections</NavLink>
-        <span aria-disabled="true" title="Coming soon"><Settings />Settings</span>
       </nav>
     </aside>
     <div className="workspace-main">

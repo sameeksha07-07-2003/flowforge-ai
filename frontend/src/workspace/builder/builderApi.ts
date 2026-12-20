@@ -1,19 +1,23 @@
 import { apiMutation, apiRequest, type ApiIssue } from '../../auth/api'
 import type { WorkflowStatus } from '../workflowApi'
 
-export const activityTypes = ['API_CALL', 'DATA_PROCESS', 'AI_SUMMARY', 'CONDITION', 'SEND_EMAIL'] as const
+export const activityTypes = ['API_CALL', 'DATA_PROCESS', 'AI_SUMMARY', 'AI_EXTRACT', 'AI_CLASSIFY', 'CONDITION', 'SEND_EMAIL'] as const
 export type ActivityType = typeof activityTypes[number]
 export const activityLabels: Record<ActivityType, string> = {
-  API_CALL: 'API Call', DATA_PROCESS: 'Data Process', AI_SUMMARY: 'AI Summary', CONDITION: 'Condition', SEND_EMAIL: 'Send Email',
+  API_CALL: 'API Call', DATA_PROCESS: 'Data Process', AI_SUMMARY: 'AI Summary', AI_EXTRACT: 'AI Extract', AI_CLASSIFY: 'AI Classify',
+  CONDITION: 'Condition', SEND_EMAIL: 'Send Email',
 }
 export type FieldMapping = { path: string; name: string }
 export const comparisonLabels = { EQ: 'Equals', NE: 'Does not equal', GT: 'Greater than', GTE: 'Greater than or equal to',
   LT: 'Less than', LTE: 'Less than or equal to' } as const
 export type ConditionRule = { path: string; operator: keyof typeof comparisonLabels; valueType: 'NUMBER' | 'TEXT' | 'BOOLEAN'; value: string }
+export type ExtractionField = { name: string; valueType: ConditionRule['valueType']; description: string }
+export type Category = { label: string; description: string }
 export type StepConfig = {
   name: string; method: string; url: string; sourceStepId?: string | null; instructions?: string;
   recipient?: string; subject?: string; message?: string; includeFailureDetails?: boolean;
   mappings?: FieldMapping[]; rule?: ConditionRule | null; connectionId?: string | null;
+  extractionFields?: ExtractionField[]; categories?: Category[];
 }
 export type Step = { id: string; type: ActivityType; x: number; y: number; config: StepConfig }
 export const outcomes = ['SUCCESS', 'FAILURE', 'TRUE', 'FALSE'] as const
@@ -55,7 +59,15 @@ export type BuilderState = {
   definition: Definition
 }
 
+export type VersionSummary = {
+  version: number; draftRevision: number; activatedAt: string; active: boolean
+  steps: number; connections: number; triggerMode: Trigger['mode']
+}
+export type VersionPage = { items: VersionSummary[]; nextBefore: number | null }
+export type VersionDetails = { version: number; activatedAt: string; definition: Definition }
+
 export const maxSteps = 20
+export const maxAiFields = 10
 export const maxCoordinate = 4000
 export const stepName = (step: Step) => step.config.name.trim() || activityLabels[step.type]
 export const outcomeLabel = { SUCCESS: 'Success', FAILURE: 'Failure', TRUE: 'True', FALSE: 'False' } as const
@@ -68,6 +80,11 @@ export function builderApi(id: string) {
     load: (signal: AbortSignal) => apiRequest<BuilderState>(`${path}/builder`, { signal }),
     save: (revision: number, definition: Definition) => apiMutation<BuilderState>(`${path}/draft`, 'PUT', { revision, definition }),
     validate: (definition: Definition) => apiMutation<{ valid: boolean; issues: ApiIssue[]; nextRunAt: string | null }>(`${path}/validate`, 'POST', definition),
+    arrange: (definition: Definition) => apiMutation<Definition>(`${path}/layout`, 'POST', definition),
+    versions: (before: number | null, signal: AbortSignal) => apiRequest<VersionPage>(
+      `${path}/versions?size=10${before === null ? '' : `&before=${before}`}`, { signal }),
+    version: (version: number, signal: AbortSignal) => apiRequest<VersionDetails>(`${path}/versions/${version}`, { signal }),
+    restoreVersion: (version: number, revision: number) => apiMutation<BuilderState>(`${path}/versions/${version}/restore`, 'POST', { revision }),
     activate: (revision: number) => apiMutation<BuilderState>(`${path}/activate`, 'POST', { revision }),
     setSchedulePaused: (paused: boolean) => apiMutation<BuilderState>(`${path}/schedule`, 'PUT', { paused }),
     run: () => apiMutation<{ runId: string }>(`${path}/run`, 'POST'),

@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -23,16 +24,23 @@ record WorkflowDefinition(
 
     static final WorkflowDefinition EMPTY = new WorkflowDefinition(List.of(), List.of(), WorkflowTrigger.MANUAL);
     private static final Set<String> HTTP_METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD");
-    private static final Set<String> ACTIVITY_TYPES = Set.of("API_CALL", "AI_SUMMARY", "SEND_EMAIL", "DATA_PROCESS", "CONDITION");
-    private static final Set<String> REQUIRES_SOURCE = Set.of("AI_SUMMARY", "DATA_PROCESS", "CONDITION");
+    private static final Set<String> ACTIVITY_TYPES = Set.of("API_CALL", "AI_SUMMARY", "AI_EXTRACT", "AI_CLASSIFY", "SEND_EMAIL", "DATA_PROCESS", "CONDITION");
+    private static final Set<String> REQUIRES_SOURCE = Set.of("AI_SUMMARY", "AI_EXTRACT", "AI_CLASSIFY", "DATA_PROCESS", "CONDITION");
+    private static final Set<String> VALUE_TYPES = Set.of("TEXT", "NUMBER", "BOOLEAN");
+    static final int MAX_AI_FIELDS = 10;
+    static final int MAX_COORDINATE = 4000;
+
+    static boolean aiActivity(String type) {
+        return "AI_SUMMARY".equals(type) || "AI_EXTRACT".equals(type) || "AI_CLASSIFY".equals(type);
+    }
 
     WorkflowDefinition {
         if (trigger == null) trigger = WorkflowTrigger.MANUAL;
     }
 
     record Node(@NotNull UUID id, @NotNull @Size(max = 30) String type,
-                @NotNull @PositiveOrZero @Max(4000) Integer x,
-                @NotNull @PositiveOrZero @Max(4000) Integer y,
+                @NotNull @PositiveOrZero @Max(MAX_COORDINATE) Integer x,
+                @NotNull @PositiveOrZero @Max(MAX_COORDINATE) Integer y,
                 @NotNull @Valid ActivityConfig config) {}
 
     record ApiCall(String name, String method, String url) {}
@@ -40,7 +48,9 @@ record WorkflowDefinition(
     record ActivityConfig(@Size(max = 120) String name, @Size(max = 8) String method, @Size(max = 2048) String url,
                           UUID sourceStepId, @Size(max = 1200) String instructions, @Size(max = 254) String recipient,
                           @Size(max = 200) String subject, @Size(max = 4000) String message, Boolean includeFailureDetails,
-                          @Size(max = 20) List<@NotNull @Valid FieldMapping> mappings, @Valid ConditionRule rule, UUID connectionId) {
+                          @Size(max = 20) List<@NotNull @Valid FieldMapping> mappings, @Valid ConditionRule rule, UUID connectionId,
+                          @Size(max = MAX_AI_FIELDS) List<@NotNull @Valid ExtractionField> extractionFields,
+                          @Size(max = MAX_AI_FIELDS) List<@NotNull @Valid Category> categories) {
         ActivityConfig {
             name = clean(name);
             method = clean(method);
@@ -51,6 +61,8 @@ record WorkflowDefinition(
             message = clean(message);
             includeFailureDetails = Boolean.TRUE.equals(includeFailureDetails);
             mappings = mappings == null ? List.of() : mappings;
+            extractionFields = extractionFields == null ? List.of() : extractionFields;
+            categories = categories == null ? List.of() : categories;
         }
 
         ApiCall apiCall() { return new ApiCall(name, method, url); }
@@ -58,7 +70,24 @@ record WorkflowDefinition(
         boolean hasNullCharacter() {
             return containsNull(name, method, url, instructions, recipient, subject, message)
                     || mappings.stream().anyMatch(mapping -> containsNull(mapping.path(), mapping.name()))
+                    || extractionFields.stream().anyMatch(field -> containsNull(field.name(), field.valueType(), field.description()))
+                    || categories.stream().anyMatch(category -> containsNull(category.label(), category.description()))
                     || rule != null && containsNull(rule.path(), rule.operator(), rule.valueType(), rule.value());
+        }
+    }
+
+    record ExtractionField(@Size(max = 64) String name, @Size(max = 16) String valueType, @Size(max = 300) String description) {
+        ExtractionField {
+            name = clean(name);
+            valueType = clean(valueType);
+            description = clean(description);
+        }
+    }
+
+    record Category(@Size(max = 80) String label, @Size(max = 300) String description) {
+        Category {
+            label = clean(label);
+            description = clean(description);
         }
     }
 
@@ -171,7 +200,12 @@ record WorkflowDefinition(
                 }
             }
             if ("DATA_PROCESS".equals(node.type())) validateMappings(node, issues);
-            if ("CONDITION".equals(node.type())) validateRule(node, issues);
+            if ("AI_EXTRACT".equals(node.type())) validateExtraction(node, issues);
+            if ("AI_CLASSIFY".equals(node.type())) validateCategories(node, issues);
+            if ("CONDITION".equals(node.type())) {
+                validateRule(node, issues);
+                validateStructuredCondition(node, issues);
+            }
             if ("SEND_EMAIL".equals(node.type())) validateEmail(node, issues);
         }
         return issues;
@@ -204,6 +238,57 @@ record WorkflowDefinition(
         }
         if (!WorkflowDataActivities.validValue(rule)) {
             issues.add(new Issue(node.id(), "rule.value", "Enter a valid comparison value for the selected type."));
+        }
+    }
+
+    private static void validateExtraction(Node node, List<Issue> issues) {
+        var fields = node.config().extractionFields();
+        if (fields.isEmpty()) issues.add(new Issue(node.id(), "extractionFields", "Add at least one field to extract."));
+        var names = new HashSet<String>();
+        for (int index = 0; index < fields.size(); index++) {
+            var field = fields.get(index);
+            String prefix = "extractionFields." + index;
+            if (!field.name().matches("[A-Za-z][A-Za-z0-9_]{0,63}") || !names.add(field.name())) {
+                issues.add(new Issue(node.id(), prefix + ".name", "Use a unique field name starting with a letter, with only letters, numbers, and underscores."));
+            }
+            if (!VALUE_TYPES.contains(field.valueType())) {
+                issues.add(new Issue(node.id(), prefix + ".valueType", "Choose Text, Number, or Boolean."));
+            }
+        }
+    }
+
+    private static void validateCategories(Node node, List<Issue> issues) {
+        var categories = node.config().categories();
+        if (categories.size() < 2) issues.add(new Issue(node.id(), "categories", "Add at least two categories."));
+        var labels = new HashSet<String>();
+        for (int index = 0; index < categories.size(); index++) {
+            var category = categories.get(index);
+            if (category.label().isBlank() || category.label().chars().anyMatch(Character::isISOControl)
+                    || !labels.add(category.label().toLowerCase(Locale.ROOT))) {
+                issues.add(new Issue(node.id(), "categories." + index + ".label", "Enter a unique, single-line category label."));
+            }
+        }
+    }
+
+    private void validateStructuredCondition(Node node, List<Issue> issues) {
+        var rule = node.config().rule();
+        if (rule == null || node.config().sourceStepId() == null || !validPath(rule.path())) return;
+        var source = nodes.stream().filter(step -> step.id().equals(node.config().sourceStepId())).findFirst().orElse(null);
+        if (source == null) return;
+        if ("AI_CLASSIFY".equals(source.type())) {
+            if (!"/label".equals(rule.path())) {
+                issues.add(new Issue(node.id(), "rule.path", "AI Classify returns a category at /label."));
+            } else if (!"TEXT".equals(rule.valueType())) {
+                issues.add(new Issue(node.id(), "rule.valueType", "Compare the category as Text."));
+            } else if (source.config().categories().stream().noneMatch(category -> category.label().equals(rule.value()))) {
+                issues.add(new Issue(node.id(), "rule.value", "Choose one of the configured category labels."));
+            }
+        } else if ("AI_EXTRACT".equals(source.type())) {
+            var field = source.config().extractionFields().stream().filter(item -> ("/" + item.name()).equals(rule.path())).findFirst();
+            if (field.isEmpty()) issues.add(new Issue(node.id(), "rule.path", "Choose a field defined in AI Extract."));
+            else if (!field.orElseThrow().valueType().equals(rule.valueType())) {
+                issues.add(new Issue(node.id(), "rule.valueType", "Use the data type configured for this extracted field."));
+            }
         }
     }
 

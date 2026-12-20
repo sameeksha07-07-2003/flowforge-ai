@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["name", "description", "nodes", "edges"],
+  "required": ["name", "description", "nodes"],
   "properties": {
     "name": {"type": "string"},
     "description": {"type": "string"},
@@ -10,13 +10,25 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["type", "name", "method", "url", "sourceIndex", "instructions", "recipient", "subject", "message", "includeFailureDetails", "mappings", "rule"],
+        "required": ["type", "name", "method", "url", "sourceIndex", "dependencies", "instructions", "recipient", "subject", "message", "includeFailureDetails", "mappings", "rule", "extractionFields", "categories"],
         "properties": {
-          "type": {"type": "string", "enum": ["API_CALL", "DATA_PROCESS", "CONDITION", "AI_SUMMARY", "SEND_EMAIL"]},
+          "type": {"type": "string", "enum": ["API_CALL", "DATA_PROCESS", "CONDITION", "AI_SUMMARY", "AI_EXTRACT", "AI_CLASSIFY", "SEND_EMAIL"]},
           "name": {"type": "string"},
           "method": {"type": "string", "enum": ["", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
           "url": {"type": "string"},
           "sourceIndex": {"type": "integer"},
+          "dependencies": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["from", "outcome"],
+              "properties": {
+                "from": {"type": "integer"},
+                "outcome": {"type": "string", "enum": ["SUCCESS", "FAILURE", "TRUE", "FALSE"]}
+              }
+            }
+          },
           "instructions": {"type": "string"},
           "recipient": {"type": "string"},
           "subject": {"type": "string"},
@@ -31,6 +43,28 @@
               "properties": {"path": {"type": "string"}, "name": {"type": "string"}}
             }
           },
+          "extractionFields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "valueType", "description"],
+              "properties": {
+                "name": {"type": "string"},
+                "valueType": {"type": "string", "enum": ["TEXT", "NUMBER", "BOOLEAN"]},
+                "description": {"type": "string"}
+              }
+            }
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["label", "description"],
+              "properties": {"label": {"type": "string"}, "description": {"type": "string"}}
+            }
+          },
           "rule": {
             "type": ["object", "null"],
             "additionalProperties": false,
@@ -42,19 +76,6 @@
               "value": {"type": "string"}
             }
           }
-        }
-      }
-    },
-    "edges": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["from", "to", "outcome"],
-        "properties": {
-          "from": {"type": "integer"},
-          "to": {"type": "integer"},
-          "outcome": {"type": "string", "enum": ["SUCCESS", "FAILURE", "TRUE", "FALSE"]}
         }
       }
     }

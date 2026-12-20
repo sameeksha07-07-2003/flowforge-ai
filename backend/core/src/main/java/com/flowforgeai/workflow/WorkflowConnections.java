@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -27,13 +28,15 @@ class WorkflowConnections {
     static final String UNAVAILABLE = "The selected connection is unavailable or does not match this activity.";
     private final JdbcClient jdbc;
     private final PublicHttpActivity publicHttp;
+    private final WorkflowAudit audit;
     private final SecretKeySpec encryptionKey;
     private final SecureRandom random = new SecureRandom();
 
-    WorkflowConnections(JdbcClient jdbc, PublicHttpActivity publicHttp,
+    WorkflowConnections(JdbcClient jdbc, PublicHttpActivity publicHttp, WorkflowAudit audit,
                         @Value("${flowforge.workflow.connections-key:}") String key) {
         this.jdbc = jdbc;
         this.publicHttp = publicHttp;
+        this.audit = audit;
         encryptionKey = key.isBlank() ? null : configuredKey(key.strip());
     }
 
@@ -55,7 +58,8 @@ class WorkflowConnections {
         return new ConnectionList(encryptionKey != null, entries);
     }
 
-    Connection create(UUID owner, Kind kind, String name, String scope, String key) {
+    @Transactional
+    public Connection create(UUID owner, Kind kind, String name, String scope, String key) {
         requireConfiguration();
         if (name.isBlank() || name.indexOf(0) >= 0) throw badRequest("Enter a valid connection name.");
         String approvedScope = kind == Kind.API ? requireApprovedOrigin(scope) : requireSender(scope);
@@ -65,21 +69,26 @@ class WorkflowConnections {
                 VALUES (:id, :owner, :kind, :name, :scope, :key)
                 """).param("id", connection.id()).param("owner", owner).param("kind", kind.name()).param("name", connection.name())
                 .param("scope", approvedScope).param("key", encrypt(owner, connection, key)).update();
+        audit.connection(owner, connection.id(), connection.name(), WorkflowAudit.Action.CONNECTION_CREATED);
         return connection;
     }
 
-    void replaceKey(UUID owner, UUID id, String key) {
+    @Transactional
+    public void replaceKey(UUID owner, UUID id, String key) {
         requireConfiguration();
         var connection = lookup(owner, id).orElseThrow(WorkflowConnections::notFound).connection();
         if (jdbc.sql("UPDATE workflow_connections SET encrypted_key = :key WHERE id = :id AND owner_id = :owner")
                 .param("key", encrypt(owner, connection, key)).param("id", id).param("owner", owner).update() == 0) {
             throw notFound();
         }
+        audit.connection(owner, id, connection.name(), WorkflowAudit.Action.CONNECTION_KEY_ROTATED);
     }
 
-    void delete(UUID owner, UUID id) {
-        if (jdbc.sql("DELETE FROM workflow_connections WHERE id = :id AND owner_id = :owner")
-                .param("id", id).param("owner", owner).update() == 0) throw notFound();
+    @Transactional
+    public void delete(UUID owner, UUID id) {
+        String name = jdbc.sql("DELETE FROM workflow_connections WHERE id = :id AND owner_id = :owner RETURNING name")
+                .param("id", id).param("owner", owner).query(String.class).optional().orElseThrow(WorkflowConnections::notFound);
+        audit.connection(owner, id, name, WorkflowAudit.Action.CONNECTION_DELETED);
     }
 
     Optional<Access> forStep(UUID owner, WorkflowDefinition.Node node) {

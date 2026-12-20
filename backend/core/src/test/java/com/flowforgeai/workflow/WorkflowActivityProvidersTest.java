@@ -2,8 +2,12 @@ package com.flowforgeai.workflow;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
 
+import jakarta.validation.Validation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -15,6 +19,138 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class WorkflowActivityProvidersTest {
     @Test
+    @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_OLLAMA", matches = "true")
+    void localModelBuildsSimpleAndBranchedDrafts() throws Exception {
+        var json = new JsonMapper();
+        var builder = RestClient.builder();
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
+                "ollama", "", "", "qwen2.5:1.5b", "http://127.0.0.1:11434", "", "", "");
+        try (var factory = Validation.buildDefaultValidatorFactory()) {
+            var generator = new WorkflowDraftGenerator(providers, json, factory.getValidator());
+            var simple = generator.generate("Fetch https://jsonplaceholder.typicode.com/posts/1 and summarize its title and body in two short sentences.").definition();
+            assertThat(simple.nodes()).extracting(WorkflowDefinition.Node::type).containsExactly("API_CALL", "AI_SUMMARY");
+            assertThat(simple.edges()).containsExactly(new WorkflowDefinition.Edge(simple.nodes().get(0).id(),
+                    simple.nodes().get(1).id(), WorkflowDefinition.Outcome.SUCCESS));
+            assertThat(simple.activationIssues()).isEmpty();
+
+            var draft = generator.generate("""
+                    Create a manual workflow named AI Decision Testing.
+
+                    1. Fetch a post using GET from https://jsonplaceholder.typicode.com/posts/1.
+
+                    2. Use AI Extract to extract the post ID into a field named post_id with Number data type.
+
+                    3. Use AI Classify on the extracted output with two categories:
+                       - first: Post ID is 1.
+                       - other: Post ID is any number other than 1.
+
+                    4. Add a Condition using the AI Classify output. Compare the /label field with "first" using the Equals operator and Text data type.
+
+                    5. If True, fetch https://jsonplaceholder.typicode.com/posts/2 using GET.
+
+                    6. If False, fetch https://jsonplaceholder.typicode.com/posts/3 using GET.
+
+                    Connect the first four activities through their Success paths. Connect the last two API calls through the Condition's True and False paths respectively.
+                    """.strip()).definition();
+            var nodes = draft.nodes();
+            assertThat(draft.activationIssues()).isEmpty();
+            assertThat(nodes).extracting(WorkflowDefinition.Node::type)
+                    .containsExactly("API_CALL", "AI_EXTRACT", "AI_CLASSIFY", "CONDITION", "API_CALL", "API_CALL");
+            assertThat(nodes.get(1).config().extractionFields()).singleElement().satisfies(field -> {
+                assertThat(field.name()).isEqualTo("post_id");
+                assertThat(field.valueType()).isEqualTo("NUMBER");
+            });
+            assertThat(nodes.get(3).config().rule().path()).isEqualTo("/label");
+            assertThat(nodes.get(3).config().rule().value()).isEqualTo("first");
+            assertThat(nodes.get(4).config().url()).endsWith("/posts/2");
+            assertThat(nodes.get(5).config().url()).endsWith("/posts/3");
+            assertThat(draft.edges()).containsExactlyInAnyOrder(
+                    new WorkflowDefinition.Edge(nodes.get(0).id(), nodes.get(1).id(), WorkflowDefinition.Outcome.SUCCESS),
+                    new WorkflowDefinition.Edge(nodes.get(1).id(), nodes.get(2).id(), WorkflowDefinition.Outcome.SUCCESS),
+                    new WorkflowDefinition.Edge(nodes.get(2).id(), nodes.get(3).id(), WorkflowDefinition.Outcome.SUCCESS),
+                    new WorkflowDefinition.Edge(nodes.get(3).id(), nodes.get(4).id(), WorkflowDefinition.Outcome.TRUE),
+                    new WorkflowDefinition.Edge(nodes.get(3).id(), nodes.get(5).id(), WorkflowDefinition.Outcome.FALSE));
+        }
+    }
+
+    @Test
+    void structuredActivitiesUseEachProviderSchemaAndCredentialContract() {
+        var json = new JsonMapper();
+        var schema = json.readTree("""
+                {"type":"object","additionalProperties":false,"required":["label"],
+                 "properties":{"label":{"type":"string","enum":["urgent","routine"]}}}
+                """);
+        String output = "{\"label\":\"urgent\"}";
+        for (String provider : List.of("openai", "ollama", "cloudflare")) {
+            var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
+                var payload = json.readTree(body);
+                String response;
+                switch (provider) {
+                    case "openai" -> {
+                        assertThat(request.getURI()).isEqualTo(URI.create("https://api.openai.com/v1/responses"));
+                        assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer test-openai");
+                        var format = payload.path("text").path("format");
+                        assertThat(format.path("name").asText()).isEqualTo("workflow_activity");
+                        assertThat(format.path("schema")).isEqualTo(schema);
+                        assertThat(format.path("strict").asBoolean()).isTrue();
+                        assertThat(payload.path("store").asBoolean(true)).isFalse();
+                        response = json.writeValueAsString(Map.of("status", "completed", "output", List.of(Map.of("type", "message",
+                                "content", List.of(Map.of("type", "output_text", "text", output))))));
+                    }
+                    case "ollama" -> {
+                        assertThat(request.getURI()).isEqualTo(URI.create("http://127.0.0.1:11434/api/chat"));
+                        assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isNull();
+                        assertThat(payload.path("format")).isEqualTo(schema);
+                        assertThat(payload.path("options").path("temperature").asInt()).isZero();
+                        assertThat(payload.path("messages").get(1).path("content").asText()).isEqualTo("Account blocked");
+                        response = json.writeValueAsString(Map.of("done", true, "message", Map.of("content", output)));
+                    }
+                    default -> {
+                        assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer test-cloudflare");
+                        assertThat(payload.path("response_format").path("json_schema")).isEqualTo(schema);
+                        assertThat(payload.path("max_tokens").asInt()).isEqualTo(800);
+                        response = "{\"success\":true,\"result\":{\"response\":" + output + "}}";
+                    }
+                }
+                var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+                result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                return result;
+            });
+            var cloudflare = new CloudflareWorkflowAi(builder, json, "0123456789abcdef0123456789abcdef", "test-cloudflare",
+                    "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+            var providers = new WorkflowActivityProviders(builder, cloudflare, provider, "test-openai", "test-model", "qwen2.5:1.5b",
+                    "http://127.0.0.1:11434", "", "", "");
+            var result = providers.generateStructured("Account blocked", "Classify the input.", schema, 800);
+            assertThat(result.succeeded()).as(provider).isTrue();
+            assertThat(result.output()).isEqualTo(output);
+        }
+    }
+
+    @Test
+    void refusedOrIncompleteOpenAiOutputAndDuplicateCloudflareFieldsAreRejected() {
+        var json = new JsonMapper();
+        var schema = json.readTree("{\"type\":\"object\"}");
+        for (String response : List.of(
+                "{\"status\":\"incomplete\",\"output\":[]}",
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"Cannot answer\"}]}]}",
+                "{\"success\":true,\"result\":{\"response\":{\"label\":\"urgent\",\"label\":\"routine\"}}}")) {
+            var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
+                var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+                result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                return result;
+            });
+            String provider = response.startsWith("{\"success\"") ? "cloudflare" : "openai";
+            var cloudflare = new CloudflareWorkflowAi(builder, json, "0123456789abcdef0123456789abcdef", "test-cloudflare",
+                    "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+            var providers = new WorkflowActivityProviders(builder, cloudflare, provider, "test-openai", "test-model", "qwen2.5:1.5b",
+                    "http://127.0.0.1:11434", "", "", "");
+            var result = providers.generateStructured("Source", "Classify", schema, 800);
+            assertThat(result.succeeded()).isFalse();
+            assertThat(result.output()).isNull();
+        }
+    }
+
+    @Test
     void ollamaGeneratesStructuredDraftsWithoutOpenAiCredentials() {
         var json = new JsonMapper();
         var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
@@ -22,13 +158,14 @@ class WorkflowActivityProvidersTest {
             assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isNull();
             var payload = json.readTree(body);
             assertThat(payload.path("format").path("type").asText()).isEqualTo("object");
-            assertThat(payload.path("messages").get(3).path("content").asText()).isEqualTo("Build a draft");
+            assertThat(payload.path("messages").get(5).path("content").asText()).isEqualTo("Build a draft");
+            assertThat(payload.path("messages").get(4).path("content").asText()).contains("TRUE", "FALSE", "dependencies");
             var response = new MockClientHttpResponse("{\"done\":true,\"message\":{\"content\":\"{}\"}}"
                     .getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
             return response;
         });
-        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, "", "", ""),
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
                 "ollama", "test-openai-key", "cloud-model", "qwen2.5:1.5b",
                 "http://127.0.0.1:11434", "", "", "");
         var result = providers.generateDraft("Build a draft", "Return a JSON object", json.readTree("{}"),
@@ -54,7 +191,7 @@ class WorkflowActivityProvidersTest {
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
             return response;
         });
-        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, "", "", ""),
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
                 "ollama", "test-openai-key", "cloud-model", "qwen2.5:1.5b",
                 "http://127.0.0.1:11434", "", "", "");
 
@@ -88,7 +225,7 @@ class WorkflowActivityProvidersTest {
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
             return response;
         });
-        var cloudflare = new CloudflareWorkflowAi(builder, account, "test-workers-ai-token", model);
+        var cloudflare = new CloudflareWorkflowAi(builder, json, account, "test-workers-ai-token", model);
         var providers = new WorkflowActivityProviders(builder, cloudflare, "cloudflare", "unused-openai-key",
                 "cloud-model", "local-model", "http://127.0.0.1:11434", "", "", "");
 

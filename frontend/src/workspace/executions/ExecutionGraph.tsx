@@ -18,8 +18,8 @@ export function ExecutionGraph({ data, selected, onSelect }: { data: Details; se
   const [available, setAvailable] = useState(0)
   const graph = data.definition
   const xOffset = 191 - Math.min(0, ...graph.nodes.map(step => step.x))
-  const width = Math.max(300, ...graph.nodes.map(step => step.x + xOffset + cardWidth + 18))
-  const height = Math.max(250, ...graph.nodes.map(step => step.y + 91))
+  const width = Math.max(300, ...graph.nodes.map(step => step.x + xOffset + cardWidth + 40))
+  const height = Math.max(250, ...graph.nodes.map(step => step.y + 110))
   const scale = zoom && available ? Math.max(.55, Math.min(1, available / width)) : 1
 
   useEffect(() => {
@@ -38,11 +38,15 @@ export function ExecutionGraph({ data, selected, onSelect }: { data: Details; se
     context.clearRect(0, 0, width, height)
     const steps = new Map(graph.nodes.map(node => [node.id, node]))
     const results = new Map(data.steps.map(step => [step.stepId, step]))
+    const obstacles = [
+      { x: triggerX, y: triggerY, width: cardWidth, height: cardMid * 2 },
+      ...graph.nodes.map(step => ({ x: step.x + xOffset, y: step.y, width: cardWidth, height: cardMid * 2 })),
+    ]
     for (const step of graph.nodes) {
       if (!graph.edges.some(edge => edge.to === step.id)) {
         context.globalAlpha = .65
         drawWire(context, wireGeometry({ x: triggerX + cardWidth, y: triggerY + cardMid },
-          { x: step.x + xOffset, y: step.y + cardMid }), 'SUCCESS')
+          { x: step.x + xOffset, y: step.y + cardMid }, obstacles), 'SUCCESS')
       }
     }
     for (const edge of graph.edges) {
@@ -55,7 +59,7 @@ export function ExecutionGraph({ data, selected, onSelect }: { data: Details; se
       context.globalAlpha = passed ? 1 : .4
       const offset = upperOutcome(edge.outcome) ? -8 : 8
       drawWire(context, wireGeometry({ x: from.x + xOffset + cardWidth, y: from.y + cardMid + offset },
-        { x: to.x + xOffset, y: to.y + cardMid + offset }), edge.outcome)
+        { x: to.x + xOffset, y: to.y + cardMid + offset }, obstacles), edge.outcome)
     }
     context.globalAlpha = 1
   }, [graph, data.steps, xOffset, width, height])
