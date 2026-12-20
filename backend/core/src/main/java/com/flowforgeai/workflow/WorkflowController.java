@@ -97,6 +97,13 @@ class WorkflowController {
         return new Validation(issues.isEmpty(), issues, next);
     }
 
+    @PostMapping("/{id}/layout")
+    WorkflowDefinition arrangeDraft(Authentication authentication, @PathVariable UUID id,
+                                    @Valid @RequestBody WorkflowDefinition definition) {
+        if (!workflows.exists(owner(authentication), id)) throw unavailable();
+        return WorkflowLayout.arrange(definition);
+    }
+
     @PostMapping("/{id}/activate")
     BuilderState activate(Authentication authentication, @PathVariable UUID id, @Valid @RequestBody Activate form) {
         return builder.activate(owner(authentication), id, form.revision());

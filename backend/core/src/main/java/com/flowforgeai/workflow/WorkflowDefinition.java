@@ -28,6 +28,7 @@ record WorkflowDefinition(
     private static final Set<String> REQUIRES_SOURCE = Set.of("AI_SUMMARY", "AI_EXTRACT", "AI_CLASSIFY", "DATA_PROCESS", "CONDITION");
     private static final Set<String> VALUE_TYPES = Set.of("TEXT", "NUMBER", "BOOLEAN");
     static final int MAX_AI_FIELDS = 10;
+    static final int MAX_COORDINATE = 4000;
 
     static boolean aiActivity(String type) {
         return "AI_SUMMARY".equals(type) || "AI_EXTRACT".equals(type) || "AI_CLASSIFY".equals(type);
@@ -38,8 +39,8 @@ record WorkflowDefinition(
     }
 
     record Node(@NotNull UUID id, @NotNull @Size(max = 30) String type,
-                @NotNull @PositiveOrZero @Max(4000) Integer x,
-                @NotNull @PositiveOrZero @Max(4000) Integer y,
+                @NotNull @PositiveOrZero @Max(MAX_COORDINATE) Integer x,
+                @NotNull @PositiveOrZero @Max(MAX_COORDINATE) Integer y,
                 @NotNull @Valid ActivityConfig config) {}
 
     record ApiCall(String name, String method, String url) {}

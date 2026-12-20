@@ -73,6 +73,7 @@ export function builderApi(id: string) {
     load: (signal: AbortSignal) => apiRequest<BuilderState>(`${path}/builder`, { signal }),
     save: (revision: number, definition: Definition) => apiMutation<BuilderState>(`${path}/draft`, 'PUT', { revision, definition }),
     validate: (definition: Definition) => apiMutation<{ valid: boolean; issues: ApiIssue[]; nextRunAt: string | null }>(`${path}/validate`, 'POST', definition),
+    arrange: (definition: Definition) => apiMutation<Definition>(`${path}/layout`, 'POST', definition),
     activate: (revision: number) => apiMutation<BuilderState>(`${path}/activate`, 'POST', { revision }),
     setSchedulePaused: (paused: boolean) => apiMutation<BuilderState>(`${path}/schedule`, 'PUT', { paused }),
     run: () => apiMutation<{ runId: string }>(`${path}/run`, 'POST'),

@@ -7,7 +7,7 @@ import { BuilderCanvas, dragActivity } from './BuilderCanvas'
 import { activityIcons } from './activityIcons'
 import { StepConfiguration } from './StepConfiguration'
 import { formatTriggerTime, TriggerSettings } from './TriggerSettings'
-import { activityLabels, activityTypes, builderApi, type ActivityType, type BuilderState, type Connection, type Definition, type Edge, type Outcome, manualTrigger, maxSteps, outcomeLabel, removeWorkflowEdge, sameEdge, stepName, stepOutcomes } from './builderApi'
+import { activityLabels, activityTypes, builderApi, type ActivityType, type BuilderState, type Connection, type Definition, type Edge, type Outcome, manualTrigger, maxCoordinate, maxSteps, outcomeLabel, removeWorkflowEdge, sameEdge, stepName, stepOutcomes } from './builderApi'
 import './builder.css'
 
 export function WorkflowBuilderPage() {
@@ -51,7 +51,7 @@ function BuilderLoader({ id, backTo }: { id: string; backTo: string }) {
   </section>
 }
 
-type Operation = 'save' | 'validate' | 'review' | 'activate' | 'run' | 'pause' | 'resume'
+type Operation = 'save' | 'validate' | 'review' | 'activate' | 'run' | 'pause' | 'resume' | 'arrange'
 
 function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; backTo: string; reload: () => void }) {
   const { endSession } = useWorkspace()
@@ -102,16 +102,22 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
   function addStep(type: ActivityType, position?: { x: number; y: number }) {
     if (definition.nodes.length >= maxSteps) return
     const id = crypto.randomUUID()
-    const columns = Math.max(1, Math.min(3, Math.floor((canvasViewport.current?.clientWidth ?? 0) / 215)))
-    let slot = 0
     let location = position
-    while (!location) {
-      const candidate = { x: 24 + (slot % columns) * 230, y: 27 + Math.floor(slot / columns) * 110 }
-      if (!definition.nodes.some(step => Math.abs(step.x - candidate.x) < 188 && Math.abs(step.y - candidate.y) < 73)) location = candidate
-      slot++
+    if (!location) {
+      const anchor = selectedStep ?? definition.nodes.at(-1)
+      const x = Math.min(maxCoordinate, anchor ? anchor.x + 248 : 40)
+      const overlaps = (candidate: { x: number; y: number }) => definition.nodes.some(step =>
+        Math.abs(step.x - candidate.x) < 196 && Math.abs(step.y - candidate.y) < 92)
+      for (let y = anchor?.y ?? 56; y <= maxCoordinate; y += 136) {
+        if (!overlaps({ x, y })) { location = { x, y }; break }
+      }
+      for (let slot = 0; !location; slot++) {
+        const candidate = { x: 40 + (slot % 16) * 248, y: 56 + Math.floor(slot / 16) * 136 }
+        if (!overlaps(candidate)) location = candidate
+      }
     }
     const step = { id, type, ...location,
-      config: { name: `${activityLabels[type]} ${slot || definition.nodes.length + 1}`, method: type === 'API_CALL' ? 'GET' : '', url: '',
+      config: { name: `${activityLabels[type]} ${definition.nodes.length + 1}`, method: type === 'API_CALL' ? 'GET' : '', url: '',
         ...(type === 'AI_EXTRACT' ? { extractionFields: [{ name: '', valueType: 'TEXT' as const, description: '' }] } : {}),
         ...(type === 'AI_CLASSIFY' ? { categories: [{ label: '', description: '' }, { label: '', description: '' }] } : {}) } }
     change(current => ({ ...current, nodes: [...current.nodes, step] }))
@@ -187,6 +193,24 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
       if (operation === 'run') {
         const receipt = await api.run()
         navigate(`/executions/${receipt.runId}`)
+        return
+      }
+      if (operation === 'arrange') {
+        const arranged = await api.arrange(definition)
+        const positions = new Map(arranged.nodes.map(node => [node.id, node]))
+        const nodes = definition.nodes.map(node => {
+          const position = positions.get(node.id)
+          return position && (position.x !== node.x || position.y !== node.y)
+            ? { ...node, x: position.x, y: position.y } : node
+        })
+        if (nodes.every((node, index) => node === definition.nodes[index])) {
+          setNotice('Activities are already arranged.')
+        } else {
+          setDefinition({ ...definition, nodes })
+          setNextPreview(null)
+          setNotice('Activities arranged. Click Save Draft to keep the layout.')
+        }
+        setConnecting(null)
         return
       }
       if (operation === 'pause' || operation === 'resume') {
@@ -306,6 +330,7 @@ function BuilderEditor({ initial, backTo, reload }: { initial: BuilderState; bac
       </aside>
       <BuilderCanvas definition={definition} selected={selected} selectedEdge={selectedEdge} connecting={connecting} invalid={invalid} disabled={!!busy}
         viewport={canvasViewport} expanded={canvasExpanded} onToggleExpanded={() => setCanvasExpanded(current => !current)}
+        onArrange={() => perform('arrange')}
         onAdd={addStep} onMove={(id, x, y) => change(current => ({ ...current, nodes: current.nodes.map(step =>
           step.id === id && (step.x !== x || step.y !== y) ? { ...step, x, y } : step) }))}
         onConnect={connect} onDelete={deleteStep} onDisconnect={disconnect} onConnectFrom={setConnecting} onSelectEdge={setSelection} onSelect={id => {

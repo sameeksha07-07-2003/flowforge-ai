@@ -776,6 +776,20 @@ class ExecutionAccessTest {
                 .contains("AI_EXTRACT", "AI_CLASSIFY");
         assertThat(advanced.path("definition").path("edges").size()).isEqualTo(5);
         String advancedResource = "/api/workflows/" + advanced.path("id").asText();
+        for (int index = 1; index <= 4; index++) {
+            assertThat(advancedNodes.get(index).path("x").asInt()).isGreaterThan(advancedNodes.get(index - 1).path("x").asInt());
+        }
+        assertThat(advancedNodes.get(4).path("x").asInt()).isEqualTo(advancedNodes.get(5).path("x").asInt());
+        assertThat(advancedNodes.get(4).path("y").asInt()).isLessThan(advancedNodes.get(5).path("y").asInt());
+        var moved = JSON.readValue(advanced.path("definition").toString(), WorkflowDefinition.class);
+        var scrambled = new WorkflowDefinition(moved.nodes().stream().map(node ->
+                new WorkflowDefinition.Node(node.id(), node.type(), 0, 0, node.config())).toList(), moved.edges(), moved.trigger());
+        var layoutRequest = Map.of("nodes", scrambled.nodes(), "edges", scrambled.edges(), "trigger", scrambled.trigger());
+        var rearranged = owner.json("POST", advancedResource + "/layout", layoutRequest, 200);
+        assertThat(JSON.readValue(rearranged.toString(), WorkflowDefinition.class)).isEqualTo(moved);
+        assertThat(authenticated("Other Layout User").request("POST", advancedResource + "/layout", layoutRequest, null).statusCode()).isEqualTo(404);
+        assertThat(owner.json("GET", advancedResource + "/builder", null, 200).path("draftRevision").asInt())
+                .isEqualTo(advanced.path("draftRevision").asInt());
         owner.json("POST", advancedResource + "/activate", Map.of("revision", advanced.path("draftRevision").asInt()), 200);
         String advancedRun = owner.json("POST", advancedResource + "/run", null, 202).path("runId").asText();
         var details = await(owner, advancedRun, "SUCCEEDED");

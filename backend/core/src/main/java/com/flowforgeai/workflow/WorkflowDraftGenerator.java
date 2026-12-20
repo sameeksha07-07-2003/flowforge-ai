@@ -104,7 +104,7 @@ class WorkflowDraftGenerator {
                     source == -1 ? null : ids.get(source),
                     step.instructions(), step.recipient(), step.subject(), step.message(), step.includeFailureDetails(), step.mappings(), step.rule(), null,
                     step.extractionFields(), step.categories());
-            nodes.add(new WorkflowDefinition.Node(ids.get(index), step.type(), 48 + index % 4 * 250, 36 + index / 4 * 155, config));
+            nodes.add(new WorkflowDefinition.Node(ids.get(index), step.type(), 0, 0, config));
             for (var dependency : step.dependencies()) {
                 if (dependency.from() < 0 || dependency.from() >= index) {
                     throw new InvalidPlan("Node " + index + " has a dependency that does not refer to an earlier node.");
@@ -127,7 +127,7 @@ class WorkflowDraftGenerator {
                 && explicitSources.contains(issue.nodeId()))) {
             throw new InvalidPlan("A selected source is unavailable on at least one route to its activity.");
         }
-        return new Draft(plan.name().strip(), plan.description().strip(), definition);
+        return new Draft(plan.name().strip(), plan.description().strip(), WorkflowLayout.arrange(definition));
     }
 
     private static final class InvalidPlan extends RuntimeException {
