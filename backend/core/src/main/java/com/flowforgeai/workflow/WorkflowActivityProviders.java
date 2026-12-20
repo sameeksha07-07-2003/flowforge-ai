@@ -20,12 +20,25 @@ import tools.jackson.databind.JsonNode;
 
 @Component
 class WorkflowActivityProviders {
-    private static final String DRAFT_EXAMPLE = """
+    private static final String DRAFT_EXAMPLE = compactExample("""
             {"name":"News summary","description":"Fetch and summarize the news.","nodes":[
-              {"type":"API_CALL","name":"Fetch news","sourceIndex":-1,"method":"GET","url":"https://example.com/news"},
-              {"type":"AI_SUMMARY","name":"Summarize news","sourceIndex":0,"instructions":"Write a short summary."}
-            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"}]}
-            """;
+              {"type":"API_CALL","name":"Fetch news","sourceIndex":-1,"method":"GET","url":"https://example.com/news","dependencies":[]},
+              {"type":"AI_SUMMARY","name":"Summarize news","sourceIndex":0,"instructions":"Write a short summary.","dependencies":[{"from":0,"outcome":"SUCCESS"}]}
+            ]}
+            """);
+    private static final String BRANCH_EXAMPLE = compactExample("""
+            {"name":"Order routing","description":"Route an order by amount.","nodes":[
+              {"type":"API_CALL","name":"Fetch order","sourceIndex":-1,"method":"GET","url":"https://example.com/order","dependencies":[]},
+              {"type":"AI_EXTRACT","name":"Extract amount","sourceIndex":0,
+               "extractionFields":[{"name":"amount","valueType":"NUMBER","description":"Order amount"}],"dependencies":[{"from":0,"outcome":"SUCCESS"}]},
+              {"type":"AI_CLASSIFY","name":"Classify amount","sourceIndex":1,
+               "categories":[{"label":"high","description":"Amount at least 100"},{"label":"low","description":"Amount below 100"}],"dependencies":[{"from":1,"outcome":"SUCCESS"}]},
+              {"type":"CONDITION","name":"Check label","sourceIndex":2,
+               "rule":{"path":"/label","operator":"EQ","valueType":"TEXT","value":"high"},"dependencies":[{"from":2,"outcome":"SUCCESS"}]},
+              {"type":"API_CALL","name":"High branch","sourceIndex":-1,"method":"GET","url":"https://example.com/high","dependencies":[{"from":3,"outcome":"TRUE"}]},
+              {"type":"API_CALL","name":"Low branch","sourceIndex":-1,"method":"GET","url":"https://example.com/low","dependencies":[{"from":3,"outcome":"FALSE"}]}
+            ]}
+            """);
     private final RestClient summaryClient;
     private final RestClient resend;
     private final CloudflareWorkflowAi cloudflare;
@@ -119,7 +132,10 @@ class WorkflowActivityProviders {
             if (usesOllama()) {
                 var document = ollamaJson(localSchema, 2400, List.of(Map.of("role", "system", "content", instructions),
                         Map.of("role", "user", "content", "Fetch https://example.com/news and write a short AI summary."),
-                        Map.of("role", "assistant", "content", DRAFT_EXAMPLE), Map.of("role", "user", "content", prompt)));
+                        Map.of("role", "assistant", "content", DRAFT_EXAMPLE),
+                        Map.of("role", "user", "content", "Fetch an order from https://example.com/order, extract its numeric amount, classify it as high or low, compare its label to high, and fetch https://example.com/high if true or https://example.com/low if false."),
+                        Map.of("role", "assistant", "content", BRANCH_EXAMPLE),
+                        Map.of("role", "user", "content", prompt)));
                 if (document == null || !document.path("done").asBoolean() || "length".equals(document.path("done_reason").asText())) {
                     return unavailable("Ollama did not complete the draft. Try a shorter description.");
                 }
@@ -195,6 +211,10 @@ class WorkflowActivityProviders {
     private static Result draftOutput(String value) {
         return value.isEmpty() ? unavailable("The AI did not return a draft. Try a more specific description.")
                 : new Result(200, value, null, false);
+    }
+
+    private static String compactExample(String example) {
+        return String.join("", example.lines().map(String::strip).toList());
     }
 
     private static String outputText(JsonNode document) {

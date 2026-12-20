@@ -115,7 +115,7 @@ The **Dashboard** shows the past seven days of run counts, success rate, and ave
 
 ## Create with AI
 
-On **My Workflows**, choose **Create with AI** and describe the steps and branches you want. The configured AI provider proposes a graph with a Manual trigger, including structured AI activities when requested. FlowForge checks the graph and opens the saved draft in the Builder. Review the URLs, recipients, extracted fields, categories, and conditions and fill in missing details. Use the normal validation and activation controls when you’re ready to run it.
+On **My Workflows**, choose **Create with AI** and describe the steps and branches you want. The configured AI provider proposes ordered activities with data-source references and earlier dependencies. FlowForge constructs the graph, adds Success connections from ordinary data sources, and requires explicit True or False dependencies for Condition branches. If a completed AI response fails graph validation, the backend requests one correction. A valid draft opens in the Builder with a Manual trigger. Review the URLs, recipients, extracted fields, categories, and conditions and fill in missing details. Use the normal validation and activation controls when you’re ready to run it.
 
 ## Saved connections
 

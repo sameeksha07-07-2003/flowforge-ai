@@ -80,17 +80,19 @@ class ExecutionAccessTest {
     private static final String EMAIL_KEY = "test-saved-email-key";
     private static final String GENERATED_PLAN = """
             {"name":"Summarize a post","description":"A generated workflow draft.","nodes":[
-              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1},
-              {"type":"AI_SUMMARY","name":"Summarize","instructions":"Write one sentence.","sourceIndex":0}
-            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"}]}
+              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1,"dependencies":[]},
+              {"type":"AI_SUMMARY","name":"Summarize","instructions":"Write one sentence.","sourceIndex":0,"dependencies":[]}
+            ]}
             """;
     private static final String GENERATED_AI_PLAN = """
             {"name":"Classify post","description":"Extract and classify a post.","nodes":[
-              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1},
-              {"type":"AI_EXTRACT","name":"Extract","sourceIndex":0,"extractionFields":[{"name":"post_id","valueType":"NUMBER","description":"Post ID"}]},
-              {"type":"AI_CLASSIFY","name":"Classify","sourceIndex":1,"categories":[{"label":"first","description":"Post ID 1"},{"label":"other","description":"Other post IDs"}]},
-              {"type":"CONDITION","name":"Route","sourceIndex":2,"rule":{"path":"/label","operator":"EQ","valueType":"TEXT","value":"first"}}
-            ],"edges":[{"from":0,"to":1,"outcome":"SUCCESS"},{"from":1,"to":2,"outcome":"SUCCESS"},{"from":2,"to":3,"outcome":"SUCCESS"}]}
+              {"type":"API_CALL","name":"Fetch a post","method":"GET","url":"https://jsonplaceholder.typicode.com/posts/1","sourceIndex":-1,"dependencies":[]},
+              {"type":"AI_EXTRACT","name":"Extract","sourceIndex":0,"extractionFields":[{"name":"post_id","valueType":"NUMBER","description":"Post ID"}],"dependencies":[]},
+              {"type":"AI_CLASSIFY","name":"Classify","sourceIndex":1,"categories":[{"label":"first","description":"Post ID 1"},{"label":"other","description":"Other post IDs"}],"dependencies":[]},
+              {"type":"CONDITION","name":"Route","sourceIndex":2,"rule":{"path":"/label","operator":"EQ","valueType":"TEXT","value":"first"},"dependencies":[]},
+              {"type":"API_CALL","name":"True branch","sourceIndex":-1,"method":"GET","url":"https://jsonplaceholder.typicode.com/posts/2","dependencies":[{"from":3,"outcome":"TRUE"}]},
+              {"type":"API_CALL","name":"False branch","sourceIndex":-1,"method":"GET","url":"https://jsonplaceholder.typicode.com/posts/3","dependencies":[{"from":3,"outcome":"FALSE"}]}
+            ]}
             """;
     @LocalServerPort int port;
     @LocalManagementPort int managementPort;
@@ -751,19 +753,34 @@ class ExecutionAccessTest {
         String workflow = "/api/workflows/" + draft.path("id").asText();
         assertThat(owner.request("POST", workflow + "/run", null, null).statusCode()).isEqualTo(409);
         assertThat(owner.request("POST", "/api/workflows/ai-draft", Map.of("prompt", "Test an invalid cycle."), null).statusCode()).isEqualTo(422);
+        assertThat(providerRequests).hasSize(2);
+        providerRequests.clear();
         assertThat(owner.json("GET", "/api/workflows", null, 200).path("total").asLong()).isEqualTo(1);
         owner.json("POST", workflow + "/activate", Map.of("revision", draft.path("draftRevision").asInt()), 200);
         String run = owner.json("POST", workflow + "/run", null, 202).path("runId").asText();
         await(owner, run, "SUCCEEDED");
         providerRequests.clear();
-        var advanced = owner.json("POST", "/api/workflows/ai-draft", Map.of("prompt", "Extract and classify the post ID."), 201);
+        var advanced = owner.json("POST", "/api/workflows/ai-draft",
+                Map.of("prompt", "Extract and classify the post ID with a malformed dependency on the first attempt."), 201);
         var advancedNodes = advanced.path("definition").path("nodes");
+        assertThat(advancedNodes.size()).isEqualTo(6);
         assertThat(advancedNodes.get(1).path("type").asText()).isEqualTo("AI_EXTRACT");
         assertThat(advancedNodes.get(1).path("config").path("extractionFields").get(0).path("name").asText()).isEqualTo("post_id");
         assertThat(advancedNodes.get(2).path("config").path("categories").get(1).path("label").asText()).isEqualTo("other");
-        var sentSchema = providerRequests.remove().body().path("text").path("format").path("schema");
+        var firstRequest = providerRequests.remove().body();
+        var correctionRequest = providerRequests.remove().body();
+        assertThat(correctionRequest.path("instructions").asText()).contains("previous plan was invalid", "earlier node");
+        assertThat(providerRequests).isEmpty();
+        var sentSchema = firstRequest.path("text").path("format").path("schema");
         assertThat(sentSchema.path("properties").path("nodes").path("items").path("properties").path("type").path("enum").toString())
                 .contains("AI_EXTRACT", "AI_CLASSIFY");
+        assertThat(advanced.path("definition").path("edges").size()).isEqualTo(5);
+        String advancedResource = "/api/workflows/" + advanced.path("id").asText();
+        owner.json("POST", advancedResource + "/activate", Map.of("revision", advanced.path("draftRevision").asInt()), 200);
+        String advancedRun = owner.json("POST", advancedResource + "/run", null, 202).path("runId").asText();
+        var details = await(owner, advancedRun, "SUCCEEDED");
+        assertThat(activity(details, UUID.fromString(advancedNodes.get(4).path("id").asText())).path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(activity(details, UUID.fromString(advancedNodes.get(5).path("id").asText())).path("status").asText()).isEqualTo("SKIPPED");
     }
 
     private static Map<String, Object> step(UUID id, String name, String path, int x, int y) {
@@ -881,7 +898,10 @@ class ExecutionAccessTest {
             String output = switch (format.path("name").asText()) {
                 case "workflow_draft" -> {
                     String prompt = input.path("input").asText();
-                    if (prompt.contains("invalid cycle")) yield GENERATED_PLAN.replace("\"to\":1", "\"to\":0");
+                    if (prompt.contains("invalid cycle")) yield GENERATED_PLAN.replace("\"sourceIndex\":0", "\"sourceIndex\":1");
+                    if (prompt.contains("malformed dependency") && !input.path("instructions").asText().contains("previous plan was invalid")) {
+                        yield GENERATED_AI_PLAN.replace("\"from\":3,\"outcome\":\"TRUE\"", "\"from\":6,\"outcome\":\"TRUE\"");
+                    }
                     yield prompt.contains("Extract and classify") ? GENERATED_AI_PLAN : GENERATED_PLAN;
                 }
                 case "workflow_activity" -> {

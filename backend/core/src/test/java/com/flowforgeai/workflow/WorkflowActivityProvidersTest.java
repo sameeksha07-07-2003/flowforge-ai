@@ -5,7 +5,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
+import jakarta.validation.Validation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -16,6 +18,61 @@ import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class WorkflowActivityProvidersTest {
+    @Test
+    @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_OLLAMA", matches = "true")
+    void localModelBuildsSimpleAndBranchedDrafts() throws Exception {
+        var json = new JsonMapper();
+        var builder = RestClient.builder();
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
+                "ollama", "", "", "qwen2.5:1.5b", "http://127.0.0.1:11434", "", "", "");
+        try (var factory = Validation.buildDefaultValidatorFactory()) {
+            var generator = new WorkflowDraftGenerator(providers, json, factory.getValidator());
+            var simple = generator.generate("Fetch https://jsonplaceholder.typicode.com/posts/1 and summarize its title and body in two short sentences.").definition();
+            assertThat(simple.nodes()).extracting(WorkflowDefinition.Node::type).containsExactly("API_CALL", "AI_SUMMARY");
+            assertThat(simple.edges()).containsExactly(new WorkflowDefinition.Edge(simple.nodes().get(0).id(),
+                    simple.nodes().get(1).id(), WorkflowDefinition.Outcome.SUCCESS));
+            assertThat(simple.activationIssues()).isEmpty();
+
+            var draft = generator.generate("""
+                    Create a manual workflow named AI Decision Testing.
+
+                    1. Fetch a post using GET from https://jsonplaceholder.typicode.com/posts/1.
+
+                    2. Use AI Extract to extract the post ID into a field named post_id with Number data type.
+
+                    3. Use AI Classify on the extracted output with two categories:
+                       - first: Post ID is 1.
+                       - other: Post ID is any number other than 1.
+
+                    4. Add a Condition using the AI Classify output. Compare the /label field with "first" using the Equals operator and Text data type.
+
+                    5. If True, fetch https://jsonplaceholder.typicode.com/posts/2 using GET.
+
+                    6. If False, fetch https://jsonplaceholder.typicode.com/posts/3 using GET.
+
+                    Connect the first four activities through their Success paths. Connect the last two API calls through the Condition's True and False paths respectively.
+                    """.strip()).definition();
+            var nodes = draft.nodes();
+            assertThat(draft.activationIssues()).isEmpty();
+            assertThat(nodes).extracting(WorkflowDefinition.Node::type)
+                    .containsExactly("API_CALL", "AI_EXTRACT", "AI_CLASSIFY", "CONDITION", "API_CALL", "API_CALL");
+            assertThat(nodes.get(1).config().extractionFields()).singleElement().satisfies(field -> {
+                assertThat(field.name()).isEqualTo("post_id");
+                assertThat(field.valueType()).isEqualTo("NUMBER");
+            });
+            assertThat(nodes.get(3).config().rule().path()).isEqualTo("/label");
+            assertThat(nodes.get(3).config().rule().value()).isEqualTo("first");
+            assertThat(nodes.get(4).config().url()).endsWith("/posts/2");
+            assertThat(nodes.get(5).config().url()).endsWith("/posts/3");
+            assertThat(draft.edges()).containsExactlyInAnyOrder(
+                    new WorkflowDefinition.Edge(nodes.get(0).id(), nodes.get(1).id(), WorkflowDefinition.Outcome.SUCCESS),
+                    new WorkflowDefinition.Edge(nodes.get(1).id(), nodes.get(2).id(), WorkflowDefinition.Outcome.SUCCESS),
+                    new WorkflowDefinition.Edge(nodes.get(2).id(), nodes.get(3).id(), WorkflowDefinition.Outcome.SUCCESS),
+                    new WorkflowDefinition.Edge(nodes.get(3).id(), nodes.get(4).id(), WorkflowDefinition.Outcome.TRUE),
+                    new WorkflowDefinition.Edge(nodes.get(3).id(), nodes.get(5).id(), WorkflowDefinition.Outcome.FALSE));
+        }
+    }
+
     @Test
     void structuredActivitiesUseEachProviderSchemaAndCredentialContract() {
         var json = new JsonMapper();
@@ -101,7 +158,8 @@ class WorkflowActivityProvidersTest {
             assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isNull();
             var payload = json.readTree(body);
             assertThat(payload.path("format").path("type").asText()).isEqualTo("object");
-            assertThat(payload.path("messages").get(3).path("content").asText()).isEqualTo("Build a draft");
+            assertThat(payload.path("messages").get(5).path("content").asText()).isEqualTo("Build a draft");
+            assertThat(payload.path("messages").get(4).path("content").asText()).contains("TRUE", "FALSE", "dependencies");
             var response = new MockClientHttpResponse("{\"done\":true,\"message\":{\"content\":\"{}\"}}"
                     .getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
