@@ -564,6 +564,18 @@ class ExecutionAccessTest {
         assertThat(outgoing.body().path("from").asText()).isEqualTo("alerts@example.com");
         assertThat(outgoing.body().path("text").asText()).contains("[redacted]").doesNotContain(ROTATED_KEY);
         assertThat(owner.request("DELETE", apiPath, null, null).statusCode()).isEqualTo(204);
+        var audit = owner.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity");
+        assertThat(audit.toString()).contains("CONNECTION_CREATED", "CONNECTION_KEY_ROTATED", "CONNECTION_DELETED")
+                .doesNotContain(API_KEY, ROTATED_KEY, EMAIL_KEY);
+        assertThat(audit.get(0).path("action").asText()).isEqualTo("CONNECTION_DELETED");
+        assertThat(audit.get(0).path("connectionId").asText()).isEqualTo(apiId);
+        assertThat(audit.get(0).path("connectionName").asText()).isEqualTo("Data API");
+        assertThat(audit.get(0).path("actorName").asText()).isEqualTo("Connection Owner");
+        assertThat(audit.get(0).path("version").isNull()).isTrue();
+        assertThat(other.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity").size()).isZero();
+        assertThat(owner.request("DELETE", apiPath, null, null).statusCode()).isEqualTo(404);
+        assertThat(jdbc.sql("SELECT count(*) FROM workflow_audit_events WHERE connection_id = :id AND action = 'CONNECTION_DELETED'")
+                .param("id", UUID.fromString(apiId)).query(Long.class).single()).isEqualTo(1);
         String missing = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
         assertThat(activity(await(owner, missing, "FAILED"), source).path("detail").asText()).contains("connection is unavailable");
 
@@ -630,12 +642,19 @@ class ExecutionAccessTest {
                 .path("config").path("url").asText()).endsWith("/source");
 
         providerRecovered.set(true);
+        assertThat(other.request("POST", "/api/executions/" + scheduled + "/resume", Map.of("stepId", primary), null)
+                .statusCode()).isEqualTo(404);
         assertThat(owner.request("POST", "/api/executions/" + scheduled + "/resume", Map.of("stepId", primary), null)
                 .statusCode()).isEqualTo(204);
         var resumed = await(owner, scheduled, "SUCCEEDED");
         assertThat(activity(resumed, primary).path("attemptCount").asInt()).isEqualTo(4);
         assertThat(activity(resumed, alert).path("attemptCount").asInt()).isEqualTo(1);
         assertThat(activity(resumed, summary).path("status").asText()).isEqualTo("SUCCEEDED");
+        var resumedEvent = owner.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity").get(0);
+        assertThat(resumedEvent.path("action").asText()).isEqualTo("RUN_RESUMED");
+        assertThat(resumedEvent.path("runId").asText()).isEqualTo(scheduled);
+        assertThat(resumedEvent.path("stepId").asText()).isEqualTo(primary.toString());
+        assertThat(resumedEvent.path("version").asInt()).isEqualTo(2);
 
         providerRecovered.set(false);
         String canceledId = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
@@ -643,6 +662,12 @@ class ExecutionAccessTest {
         assertThat(owner.request("POST", "/api/executions/" + canceledId + "/cancel", null, null).statusCode()).isEqualTo(204);
         var canceled = await(owner, canceledId, "CANCELED");
         assertThat(activity(canceled, primary).path("status").asText()).isEqualTo("CANCELED");
+        assertThat(owner.request("POST", "/api/executions/" + canceledId + "/cancel", null, null).statusCode()).isEqualTo(204);
+        var canceledEvent = owner.json("GET", "/api/executions/dashboard", null, 200).path("recentActivity").get(0);
+        assertThat(canceledEvent.path("action").asText()).isEqualTo("RUN_CANCELED");
+        assertThat(canceledEvent.path("runId").asText()).isEqualTo(canceledId);
+        assertThat(jdbc.sql("SELECT count(*) FROM workflow_audit_events WHERE run_id = :run AND action = 'RUN_CANCELED'")
+                .param("run", UUID.fromString(canceledId)).query(Long.class).single()).isEqualTo(1);
         owner.json("PUT", resource + "/draft", Map.of("revision", 2, "definition", normal), 200);
         var manual = owner.json("POST", resource + "/activate", Map.of("revision", 3), 200);
         assertThat(manual.path("activeVersion").asInt()).isEqualTo(3);

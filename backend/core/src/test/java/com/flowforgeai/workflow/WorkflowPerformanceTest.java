@@ -1,6 +1,7 @@
 package com.flowforgeai.workflow;
 
 import java.net.CookieManager;
+import java.lang.management.ManagementFactory;
 import java.net.CookiePolicy;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -23,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.flowforgeai.FlowForgeApplication;
 import io.micrometer.core.instrument.Counter;
@@ -50,8 +52,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @EnabledIfEnvironmentVariable(named = "FLOWFORGE_RUN_PERFORMANCE_TESTS", matches = "true")
 @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
 class WorkflowPerformanceTest {
-    private static final int USERS = 3;
-    private static final int RUNS_PER_USER = 8;
+    private static final int USERS = 5;
+    private static final int RUNS_PER_USER = 10;
     private static final int ACTIVITY_DELAY_MS = 100;
     private static final JsonMapper JSON = new JsonMapper();
 
@@ -80,6 +82,70 @@ class WorkflowPerformanceTest {
                 assertThat(firstCount + secondCount).isEqualTo(USERS * RUNS_PER_USER);
                 System.out.printf(Locale.ROOT, "FLOWFORGE_BENCHMARK worker_one_claims=%.0f worker_two_claims=%.0f%n",
                         firstCount, secondCount);
+                double firstBefore = claims(worker);
+                double secondBefore = claims(second);
+                try (var third = start("worker-three", true, true)) {
+                    measure("rabbit-three-workers", api);
+                    double first = claims(worker) - firstBefore;
+                    double secondWorker = claims(second) - secondBefore;
+                    double thirdWorker = claims(third);
+                    assertThat(first).isPositive();
+                    assertThat(secondWorker).isPositive();
+                    assertThat(thirdWorker).isPositive();
+                    assertThat(first + secondWorker + thirdWorker).isEqualTo(USERS * RUNS_PER_USER);
+                    System.out.printf(Locale.ROOT,
+                            "FLOWFORGE_BENCHMARK worker_one_claims=%.0f worker_two_claims=%.0f worker_three_claims=%.0f%n",
+                            first, secondWorker, thirdWorker);
+                }
+            }
+        }
+    }
+
+    @Test
+    void workflowCrudLatency() throws Exception {
+        try (var api = start("crud-api", false, false);
+             var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            api.getBean(JdbcClient.class).sql("DELETE FROM request_rate_limits").update();
+            int port = api.getEnvironment().getRequiredProperty("local.server.port", Integer.class);
+            var clients = new ArrayList<Browser>();
+            var futures = new ArrayList<Future<List<CrudTiming>>>();
+            try {
+                for (int user = 0; user < USERS; user++) {
+                    var browser = new Browser(port);
+                    clients.add(browser);
+                    browser.signIn();
+                }
+                for (var browser : clients) {
+                    futures.add(executor.submit(() -> {
+                        var results = new ArrayList<CrudTiming>();
+                        for (int index = 0; index < RUNS_PER_USER; index++) {
+                            long start = System.nanoTime();
+                            var created = browser.request("POST", "/api/workflows", Map.of("name", "CRUD test " + index), false, 201);
+                            results.add(new CrudTiming("create", elapsedMs(start)));
+                            String resource = "/api/workflows/" + created.path("id").asText();
+                            start = System.nanoTime();
+                            browser.request("GET", resource + "/builder", null, false, 200);
+                            results.add(new CrudTiming("read", elapsedMs(start)));
+                            start = System.nanoTime();
+                            browser.request("PATCH", resource, Map.of("name", "Updated", "revision", created.path("revision").asInt()), false, 200);
+                            results.add(new CrudTiming("update", elapsedMs(start)));
+                            start = System.nanoTime();
+                            browser.request("DELETE", resource, null, false, 204);
+                            results.add(new CrudTiming("delete", elapsedMs(start)));
+                        }
+                        return results;
+                    }));
+                }
+                var timings = new ArrayList<CrudTiming>();
+                for (var future : futures) timings.addAll(future.get(45, TimeUnit.SECONDS));
+                assertThat(timings).hasSize(USERS * RUNS_PER_USER * 4);
+                for (String operation : List.of("create", "read", "update", "delete")) {
+                    var values = timings.stream().filter(timing -> timing.operation().equals(operation)).map(CrudTiming::milliseconds).toList();
+                    System.out.printf(Locale.ROOT, "FLOWFORGE_CRUD operation=%s requests=%d p50=%.2fms p95=%.2fms%n",
+                            operation, values.size(), percentile(values, 50), percentile(values, 95));
+                }
+            } finally {
+                clients.forEach(Browser::close);
             }
         }
     }
@@ -226,6 +292,8 @@ class WorkflowPerformanceTest {
         var clients = new ArrayList<Browser>();
         var workload = new ArrayList<WorkItem>();
         try {
+            // Every benchmark uses isolated synthetic accounts. Separate setup budgets from the timed workload.
+            jdbc.sql("DELETE FROM request_rate_limits").update();
             for (int user = 0; user < USERS; user++) {
                 var browser = new Browser(port);
                 clients.add(browser);
@@ -241,6 +309,8 @@ class WorkflowPerformanceTest {
             var receipts = new ArrayList<Receipt>();
             var gate = new CountDownLatch(1);
             long started;
+            long cpuStart;
+            var heapPeak = new AtomicLong(heapUsed());
             try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 var futures = new ArrayList<Future<Receipt>>();
                 for (var item : workload) {
@@ -253,13 +323,15 @@ class WorkflowPerformanceTest {
                     }));
                 }
                 started = System.nanoTime();
+                cpuStart = processCpuTime();
                 gate.countDown();
                 for (var future : futures) receipts.add(future.get(15, TimeUnit.SECONDS));
             }
             List<UUID> runIds = receipts.stream().map(Receipt::run).toList();
             assertThat(runIds).doesNotHaveDuplicates().hasSize(USERS * RUNS_PER_USER);
-            List<RunTiming> timings = awaitRuns(jdbc, runIds);
+            List<RunTiming> timings = awaitRuns(jdbc, runIds, heapPeak);
             double seconds = (System.nanoTime() - started) / 1_000_000_000.0;
+            long cpuNanos = processCpuTime() - cpuStart;
             assertThat(timings).allMatch(timing -> "SUCCEEDED".equals(timing.status()));
             var attempts = jdbc.sql("""
                     SELECT count(*) AS activities, sum(attempt_count) AS attempts
@@ -273,18 +345,25 @@ class WorkflowPerformanceTest {
             var elapsed = timings.stream().map(RunTiming::elapsedMs).toList();
             System.out.printf(Locale.ROOT,
                     "FLOWFORGE_BENCHMARK name=%s runs=%d activities=%d throughput=%.2f/s wall=%.2fs "
-                            + "http_p50=%.2fms http_p95=%.2fms queue_p95=%.2fms execution_p95=%.2fms%n",
+                            + "http_p50=%.2fms http_p95=%.2fms queue_p95=%.2fms execution_p95=%.2fms "
+                            + "jvm_cpu_ms=%.2f observed_heap_peak_mib=%.2f%n",
                     name, runIds.size(), attempts.activities(), runIds.size() / seconds, seconds,
-                    percentile(requests, 50), percentile(requests, 95), percentile(queue, 95), percentile(elapsed, 95));
+                    percentile(requests, 50), percentile(requests, 95), percentile(queue, 95), percentile(elapsed, 95),
+                    cpuNanos / 1_000_000.0, heapPeak.get() / 1_048_576.0);
         } finally {
             clients.forEach(Browser::close);
         }
     }
 
     private static List<RunTiming> awaitRuns(JdbcClient jdbc, List<UUID> ids) throws InterruptedException {
+        return awaitRuns(jdbc, ids, new AtomicLong());
+    }
+
+    private static List<RunTiming> awaitRuns(JdbcClient jdbc, List<UUID> ids, AtomicLong heapPeak) throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(75).toNanos();
         List<RunTiming> timings;
         do {
+            heapPeak.accumulateAndGet(heapUsed(), Math::max);
             timings = jdbc.sql("""
                     SELECT id, status, extract(epoch FROM (started_at - created_at)) * 1000 AS queue_ms,
                         extract(epoch FROM (finished_at - created_at)) * 1000 AS elapsed_ms
@@ -302,6 +381,18 @@ class WorkflowPerformanceTest {
         var sorted = values.stream().sorted().toList();
         int index = (int) Math.ceil(sorted.size() * rank / 100.0) - 1;
         return sorted.get(Math.max(0, index));
+    }
+
+    private static long processCpuTime() {
+        return ((com.sun.management.OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getProcessCpuTime();
+    }
+
+    private static long heapUsed() {
+        return ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+    }
+
+    private static double elapsedMs(long started) {
+        return (System.nanoTime() - started) / 1_000_000.0;
     }
 
     private static WorkflowDefinition definition() {
@@ -410,4 +501,5 @@ class WorkflowPerformanceTest {
     private record Receipt(UUID run, double requestMs) {}
     private record RunTiming(UUID id, String status, double queueMs, double elapsedMs) {}
     private record AttemptCounts(long activities, long attempts) {}
+    private record CrudTiming(String operation, double milliseconds) {}
 }

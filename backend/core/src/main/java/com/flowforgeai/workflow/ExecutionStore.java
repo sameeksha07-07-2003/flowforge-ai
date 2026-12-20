@@ -29,12 +29,14 @@ class ExecutionStore {
     private final JsonMapper json;
     private final WorkflowDispatchOutbox outbox;
     private final WorkflowTelemetry telemetry;
+    private final WorkflowAudit audit;
 
-    ExecutionStore(JdbcClient jdbc, JsonMapper json, WorkflowDispatchOutbox outbox, WorkflowTelemetry telemetry) {
+    ExecutionStore(JdbcClient jdbc, JsonMapper json, WorkflowDispatchOutbox outbox, WorkflowTelemetry telemetry, WorkflowAudit audit) {
         this.jdbc = jdbc;
         this.json = json;
         this.outbox = outbox;
         this.telemetry = telemetry;
+        this.audit = audit;
     }
 
     @Transactional
@@ -315,19 +317,23 @@ class ExecutionStore {
     @Transactional
     public void cancel(UUID owner, UUID run, Instant now) {
         var state = jdbc.sql("""
-                SELECT r.status, r.traceparent FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
+                SELECT r.status, r.traceparent, r.workflow_id, r.version, r.cancel_requested
+                FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
                 WHERE r.id = :run AND w.owner_id = :owner AND w.deleted_at IS NULL FOR UPDATE OF r
                 """).param("owner", owner).param("run", run).query((rs, row) -> new RunState(
-                rs.getString("status"), rs.getString("traceparent"))).optional().orElseThrow(ExecutionStore::notFound);
+                rs.getString("status"), rs.getString("traceparent"), rs.getObject("workflow_id", UUID.class),
+                rs.getInt("version"), rs.getBoolean("cancel_requested"))).optional().orElseThrow(ExecutionStore::notFound);
         String status = state.status();
-        if ("RUNNING".equals(status)) {
+        if ("RUNNING".equals(status) && !state.cancelRequested()) {
             jdbc.sql("UPDATE workflow_runs SET cancel_requested = true WHERE id = :run").param("run", run).update();
+            audit.execution(state.workflow(), state.version(), owner, run, null, WorkflowAudit.Action.RUN_CANCEL_REQUESTED);
         } else if ("QUEUED".equals(status) || "WAITING_RETRY".equals(status)) {
             jdbc.sql("""
                     UPDATE workflow_runs SET status = 'CANCELED', finished_at = :now, next_attempt_at = NULL, detail = 'Canceled by the user.'
                     WHERE id = :run
                     """).param("now", timestamp(now)).param("run", run).update();
             closeUnfinished(run, now, "CANCELED", "Canceled by the user.");
+            audit.execution(state.workflow(), state.version(), owner, run, null, WorkflowAudit.Action.RUN_CANCELED);
             telemetry.transition(run, RunStatus.CANCELED, state.traceparent());
         }
     }
@@ -335,12 +341,13 @@ class ExecutionStore {
     @Transactional
     public void resume(UUID owner, UUID run, UUID failedStep) {
         var plan = jdbc.sql("""
-                SELECT r.workflow_id, r.status, v.definition::text FROM workflow_runs r
+                SELECT r.workflow_id, r.version, r.status, v.definition::text FROM workflow_runs r
                 JOIN workflows w ON w.id = r.workflow_id
                 JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
                 WHERE r.id = :run AND w.owner_id = :owner AND w.deleted_at IS NULL FOR UPDATE OF w, r
                 """).param("run", run).param("owner", owner).query((rs, row) -> new ResumePlan(
-                rs.getObject("workflow_id", UUID.class), RunStatus.valueOf(rs.getString("status")), definition(rs.getString("definition"))))
+                rs.getObject("workflow_id", UUID.class), rs.getInt("version"), RunStatus.valueOf(rs.getString("status")),
+                definition(rs.getString("definition"))))
                 .optional().orElseThrow(ExecutionStore::notFound);
         var node = plan.definition().nodes().stream().filter(step -> step.id().equals(failedStep)).findFirst();
         if (plan.status() != RunStatus.FAILED || node.isEmpty() || !"API_CALL".equals(node.get().type()) || !HttpActivity.replayable(node.get().config().method())
@@ -368,6 +375,7 @@ class ExecutionStore {
                         traceparent = :traceparent WHERE id = :run
                     """).param("run", run).param("traceparent", trace.traceparent()).update();
             outbox.recordReady(run, Instant.now());
+            audit.execution(plan.workflow(), plan.version(), owner, run, failedStep, WorkflowAudit.Action.RUN_RESUMED);
             telemetry.transition(run, RunStatus.QUEUED, trace.traceparent());
         }
     }
@@ -399,8 +407,8 @@ class ExecutionStore {
     record Progress(UUID id, StepStatus status, int attempts, int retries, String output, String detail, Instant retryAt) {}
     private record Claim(Job job, String previousStatus, Duration queueWait) {}
     private record CanceledRun(UUID id, String traceparent) {}
-    private record RunState(String status, String traceparent) {}
+    private record RunState(String status, String traceparent, UUID workflow, int version, boolean cancelRequested) {}
     private record Active(Integer version) {}
     private record Schedule(UUID workflow, int version, Instant dueAt, WorkflowDefinition definition) {}
-    private record ResumePlan(UUID workflow, RunStatus status, WorkflowDefinition definition) {}
+    private record ResumePlan(UUID workflow, int version, RunStatus status, WorkflowDefinition definition) {}
 }

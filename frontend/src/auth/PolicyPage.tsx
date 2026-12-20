@@ -25,7 +25,8 @@ function Privacy() {
     <h2>Outside services</h2>
     <p>API Call sends requests to the service selected in the workflow. If a hosted AI provider is enabled, it receives the prompt or source output needed for the AI activity. If email delivery is enabled, the email provider receives the address and message needed to deliver it.</p>
     <h2>Manage your data</h2>
-    <p>You can remove a workflow or a saved connection from your workspace. Contact the person who shared the demo to request removal of your stored account data or run history. Keep personal details out of public GitHub issues.</p>
+    <p>Removing a workflow hides it from the workspace and stops new scheduled executions. Its saved versions and past run records are retained for execution history. Removing a saved connection deletes its stored key from the active database.</p>
+    <p>The portfolio demo retains account data and run history while the demo is available, until the operator resets the demo or completes a verified removal request. Contact the person who shared the demo to request account or history removal. Use sample data and keep personal details out of public GitHub issues.</p>
   </>
 }
 

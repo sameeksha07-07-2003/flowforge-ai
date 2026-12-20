@@ -83,6 +83,13 @@ jobs:
               print(f"{suite}: {executed} tests ran")
           PY
 
+      - name: Upload backend coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowforge-backend-coverage
+          path: backend/core/target/site/jacoco/
+          if-no-files-found: error
+
       - name: Set up Node.js 24
         uses: actions/setup-node@v6
         with:

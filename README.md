@@ -113,7 +113,7 @@ Connect activities to the True and False arrows, save and validate the draft, ac
 
 ## Dashboard
 
-The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent workflow activity records who activated a version, restored a version to draft, paused its schedule, or resumed it. The audit log starts recording these actions when the updated backend is first used.
+The **Dashboard** shows the past seven days of run counts, success rate, and average duration. Recent activity records version activation and restoration, schedule changes, connection creation, key rotation and deletion, and manual execution resume or cancellation. The underlying audit event and its state change commit in the same database transaction. Connection and execution identifiers are retained for investigation; credential values, activity output and provider request payloads are excluded from audit events.
 
 ## Create with AI
 
@@ -139,23 +139,33 @@ Restart the backend, open **Connections**, and save an API bearer token for an H
 - Run the backend integration tests against a **separate test database**, with `FLOWFORGE_TEST_DB_URL`, `FLOWFORGE_TEST_DB_USER`, and `FLOWFORGE_TEST_DB_PASSWORD` set. Use `.\mvnw.cmd test` from `backend`. The tests cover account access, draft versioning, ownership, scheduled and manual execution, both outcomes, retries, cancellation, and resumption. Workflow tests simulate HTTP, OpenAI, and Resend responses.
 - With provider credentials configured, verify live account creation/sign-in through Google and delivery of a reset message to a test inbox.
 
+JaCoCo produces line and branch coverage in `backend/core/target/site/jacoco/index.html` during `verify`. The Maven security review uses the resolved runtime dependency tree and the public [OSV database](https://google.github.io/osv.dev/api/); the frontend review uses `npm audit`. Vulnerability scans are point-in-time checks. The public HTTP activity tests reject unapproved schemes, origins, ports, local and private IPs without making external requests.
+
+### Demo data lifecycle and database recovery
+
+This portfolio demo retains account and workflow records while it is available, until the operator resets the database or completes a verified removal request. Workflow deletion is a soft deletion; it prevents new executions and preserves prior run history. Saved connections are removed from the active database on deletion. Session and recovery-token expiry, request-budget cleanup and bounded activity output already limit temporary data. Run history has no automatic age-based purge. Use sample data and publish the operator contact with the demo.
+
+For backups, use PostgreSQL client tools matching the database major version. Create a custom-format dump in an operator-controlled location and restore into a separate empty database. Verify table counts, version data, activity outputs and encrypted connection data before using a backup. Store any retained dump securely, keep the connection encryption key separately in the secret store, and delete disposable test dumps after verification. Never restore over a live database during a rehearsal.
+
+For a verified account removal request, schedule maintenance and stop API, scheduler and workers before changing the database. Take an isolated backup, identify the account by its UUID, and remove only its data in a transaction. Delete dependent audit events, schedules, attempts, step results and runs (outbox rows cascade); clear the workflow active-version reference, then delete its versions, drafts, workflows, connections, sessions and account. Password-reset tokens cascade with account deletion. Expiring hashed rate-limit subjects are cleaned separately. The operator should verify that the intended account and its resources are gone while unrelated accounts remain, then resume services. Backup copies must also be handled according to the removal request. This is an operator procedure for a small demo.
+
 ### Performance and failure recovery
 
 Each worker can drain up to 16 available runs per database poll. It releases and reacquires its fair lock between runs so a waiting RabbitMQ delivery can make progress. The poll interval still applies when the queue is empty or the batch ends. PostgreSQL lease checks and the one-live-run constraint continue to control execution ownership.
 
-The opt-in `WorkflowPerformanceTest` submits 24 concurrent authenticated Run Now requests from three synthetic users. Each workflow executes API Call, Data Process, and Condition. The test uses an in-process HTTP activity fixture with a fixed 100 ms delay, real PostgreSQL transactions, and separate Spring application contexts for API and worker roles. It checks all 72 activities completed successfully with one attempt each and reports HTTP admission latency, queue latency, total completion time, and throughput. These are local measurements with simulated external responses.
+The opt-in `WorkflowPerformanceTest` submits 50 concurrent authenticated Run Now requests from five synthetic users. Each workflow executes API Call, Data Process, and Condition. The test uses an in-process HTTP activity fixture with a fixed 100 ms delay, real PostgreSQL transactions, and separate Spring application contexts for API and worker roles within the benchmark JVM. It checks all 150 activities completed successfully with one attempt each and reports HTTP admission latency, queue latency, total completion time, and throughput. These are local measurements with simulated external responses, on a Windows 11 laptop with an Intel Core i5-12450HX (8 cores, 12 logical processors) and 11.73 GiB RAM.
 
 | Configuration | Total completion time | Runs/sec | p95 queue delay | p95 end-to-end latency | HTTP p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Database, one worker, original one-run poll | 27.97 s | 0.86 | 26.52 s | 26.69 s | 121 ms |
-| Database, one worker, batch polling | 7.32 s | 3.28 | 6.46 s | 6.66 s | 375 ms |
-| RabbitMQ, one worker | 6.31 s | 3.80 | 5.61 s | 5.80 s | 290 ms |
-| RabbitMQ, two workers | 2.67 s | 8.98 | 2.38 s | 2.57 s | 119 ms |
-| RabbitMQ offline, database fallback | 7.22 s | 3.33 | 6.56 s | 6.79 s | 210 ms |
+| Database, one worker | 14.63 s | 3.42 | 12.77 s | 12.94 s | 259 ms |
+| RabbitMQ, one worker | 10.49 s | 4.77 | 9.68 s | 9.88 s | 285 ms |
+| RabbitMQ, two workers | 5.63 s | 8.88 | 5.02 s | 5.24 s | 191 ms |
+| RabbitMQ, three workers | 3.46 s | 14.44 | 2.89 s | 3.07 s | 201 ms |
+| RabbitMQ offline, database fallback | 13.42 s | 3.73 | 11.50 s | 11.67 s | 330 ms |
 
-The original and optimized database measurements were taken in separate local sessions. A repeated RabbitMQ trial finished in 8.98 seconds with one worker and 3.10 seconds with two workers. Each worker claimed exactly 12 of the 24 runs in that trial.
+The two workers each claimed 25 runs. The three workers claimed 17, 16 and 17 runs. The benchmark JVM reported 4.27 seconds of process CPU time and 167.80 MiB sampled peak heap for one RabbitMQ worker, and 2.08 seconds and 176.41 MiB for three workers. These figures exclude the database and broker processes. A separate authenticated CRUD test ran 50 operations per endpoint and measured p95 latencies of 65.29 ms (create), 65.80 ms (read), 51.26 ms (update) and 32.77 ms (delete).
 
-The test also terminated two dedicated child JVMs after their activities started. The survivor recovered the GET with two attempts and a successful result. The POST retained its single attempt and entered Needs Review. Both reached their final state in 20.14 seconds after termination, using normal lease expiry. While the RabbitMQ test container was stopped, all 24 runs completed through database claims and the relay recorded 22 dispatch retries.
+The test also terminated two dedicated child JVMs after their activities started. The survivor recovered the GET with two attempts and a successful result. The POST retained its single attempt and entered Needs Review. Both reached their final state in 20.66 seconds after termination, using normal lease expiry. While the RabbitMQ test container was stopped, all 50 runs completed through database claims and the relay recorded 43 dispatch retries. Results vary with hardware, database latency, provider response times and workload.
 
 To reproduce the measurements on Windows, start Docker Desktop and create the disposable services:
 
