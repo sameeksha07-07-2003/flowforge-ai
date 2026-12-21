@@ -8,6 +8,7 @@ export type AuthOptions = {
 }
 
 export type ApiIssue = { nodeId?: string | null; field: string; message: string }
+export type LoginCsrf = { headerName: string; token: string }
 
 export class AuthError extends Error {
   constructor(
@@ -61,8 +62,8 @@ function request<T>(path: string) {
   return apiRequest<T>('/api/auth' + path)
 }
 
-export async function apiMutation<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body?: object | URLSearchParams): Promise<T> {
-  const csrf = await request<{ headerName: string; token: string }>('/csrf')
+export async function apiMutation<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body?: object | URLSearchParams, preparedCsrf?: LoginCsrf): Promise<T> {
+  const csrf = preparedCsrf ?? await request<LoginCsrf>('/csrf')
   const isForm = body instanceof URLSearchParams
   return apiRequest<T>(path, {
     method,
@@ -83,7 +84,17 @@ function post<T>(path: string, body?: object | URLSearchParams) {
 export const authApi = {
   options: () => request<AuthOptions>('/options'),
   me: () => request<Account>('/me'),
-  login: (email: string, password: string) => post<void>('/login', new URLSearchParams({ email, password })),
+  prepareLogin: () => request<LoginCsrf>('/csrf'),
+  login: async (email: string, password: string, preparedCsrf?: LoginCsrf) => {
+    const form = new URLSearchParams({ email, password, includeAccount: 'true' })
+    try {
+      return await apiMutation<Account | undefined>('/api/auth/login', 'POST', form, preparedCsrf)
+    } catch (reason) {
+      // A token prepared while typing may have expired or been rotated in another tab.
+      if (!(reason instanceof AuthError) || reason.status !== 403 || !preparedCsrf) throw reason
+      return apiMutation<Account | undefined>('/api/auth/login', 'POST', form)
+    }
+  },
   signup: (data: { fullName: string; email: string; password: string; policyVersion: string; termsAccepted: boolean }) =>
     post<void>('/signup', data),
   google: (data: { signup: boolean; policyVersion?: string; termsAccepted: boolean }) =>

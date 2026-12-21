@@ -33,12 +33,17 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
     const abort = new AbortController()
     let fetching = false
     let retryAt = 0
+    let poll: number | undefined
     async function get() {
       if (fetching || abort.signal.aborted || Date.now() < retryAt) return
       fetching = true
       try {
         const result = await executionApi.details(id, abort.signal)
-        if (!abort.signal.aborted) { setData(result); setError('') }
+        if (!abort.signal.aborted) {
+          setData(result)
+          setError('')
+          if (!isLive(result.run.status)) window.clearInterval(poll)
+        }
       } catch (reason) {
         if (abort.signal.aborted) return
         if (reason instanceof AuthError && reason.status === 401) endSession()
@@ -49,9 +54,9 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
       } finally { fetching = false }
     }
     void get()
-    const poll = live ? window.setInterval(() => void get(), 1_700) : undefined
+    poll = window.setInterval(() => void get(), 1_700)
     return () => { window.clearInterval(poll); abort.abort() }
-  }, [id, reload, live, endSession])
+  }, [id, reload, endSession])
 
   const selection = selected ?? data?.steps.find(step => step.status === 'FAILED' || step.status === 'NEEDS_REVIEW')?.stepId
     ?? data?.definition.nodes[0]?.id ?? null

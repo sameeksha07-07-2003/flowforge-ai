@@ -90,3 +90,48 @@ export function builderApi(id: string) {
     run: () => apiMutation<{ runId: string }>(`${path}/run`, 'POST'),
   }
 }
+
+// Keep only a recent navigation-intent request in memory, scoped to the authenticated account.
+const prefetchLifetimeMs = 5000
+let prefetchedBuilder: { owner: string; id: string; started: number; controller: AbortController; request: Promise<BuilderState>; expiry: number } | undefined
+
+function matchingPrefetch(owner: string, id: string) {
+  const pending = prefetchedBuilder
+  return pending && pending.owner === owner && pending.id === id && Date.now() - pending.started < prefetchLifetimeMs ? pending : undefined
+}
+
+export function clearBuilderPrefetch() {
+  if (prefetchedBuilder) {
+    window.clearTimeout(prefetchedBuilder.expiry)
+    prefetchedBuilder.controller.abort()
+  }
+  prefetchedBuilder = undefined
+}
+
+export function prefetchBuilder(owner: string, id: string) {
+  if (matchingPrefetch(owner, id)) return
+  clearBuilderPrefetch()
+  const controller = new AbortController()
+  const request = builderApi(id).load(controller.signal)
+  const expiry = window.setTimeout(() => {
+    if (prefetchedBuilder?.controller === controller) clearBuilderPrefetch()
+  }, prefetchLifetimeMs)
+  prefetchedBuilder = { owner, id, controller, request, started: Date.now(), expiry }
+  // A speculative failure should never prevent a real navigation or become an unhandled rejection.
+  void request.catch(() => {
+    if (prefetchedBuilder?.controller === controller) clearBuilderPrefetch()
+  })
+}
+
+export function loadBuilder(owner: string, id: string, signal: AbortSignal, usePrefetch: boolean) {
+  const pending = usePrefetch && matchingPrefetch(owner, id)
+  if (pending) {
+    window.clearTimeout(pending.expiry)
+    void pending.request.then(() => {
+      if (prefetchedBuilder === pending) clearBuilderPrefetch()
+    }, () => {})
+    return pending.request
+  }
+  clearBuilderPrefetch()
+  return builderApi(id).load(signal)
+}

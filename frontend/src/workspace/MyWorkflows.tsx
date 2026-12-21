@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, ChevronLeft, ChevronRight, CirclePause, Layers3, Network, Pencil, Play, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import hero from '../assets/workspace-hero.png'
+import hero from '../assets/workspace-hero.webp'
 import { AuthError } from '../auth/api'
 import { useWorkspace } from './WorkspaceLayout'
 import { WorkflowDialog, type WorkflowAction } from './WorkflowDialog'
 import { AiWorkflowDialog } from './AiWorkflowDialog'
 import { workflowApi, type WorkflowPage, type WorkflowStats, type WorkflowStatus } from './workflowApi'
+import { prefetchBuilder } from './builder/builderApi'
 
 const labels = { DRAFT: 'Draft', ACTIVE: 'Active', INACTIVE: 'Inactive' }
 const statuses = ['', 'ACTIVE', 'DRAFT', 'INACTIVE'] as const
@@ -113,7 +114,7 @@ export function MyWorkflows() {
           </button>
         </div>
       </div>
-      <img className="workspace-hero-art" src={hero} alt="" />
+      <img className="workspace-hero-art" src={hero} alt="" decoding="async" />
     </section>
 
     <section className="workspace-stats" aria-label="Workflow counts">
@@ -142,6 +143,7 @@ export function MyWorkflows() {
                 <td><div className="workspace-workflow-name"><span className="workspace-workflow-icon"><Network size={21} /></span>
                   <div><strong>{workflow.name}</strong>{workflow.description && <p>{workflow.description}</p>}
                     <Link className="workspace-builder-link" to={`/workflows/${workflow.id}/builder`} state={{ returnSearch: params.toString() }}
+                      onPointerEnter={() => prefetchBuilder(account.id, workflow.id)} onFocus={() => prefetchBuilder(account.id, workflow.id)}
                       aria-label={`Open Builder for ${workflow.name}`}>Open Builder <ArrowRight size={13} /></Link>
                     <time className="workspace-mobile-date" dateTime={workflow.updatedAt}>Updated {date.format(new Date(workflow.updatedAt))}</time>
                   </div>

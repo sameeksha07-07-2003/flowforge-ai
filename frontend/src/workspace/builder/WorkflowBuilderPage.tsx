@@ -8,7 +8,7 @@ import { activityIcons } from './activityIcons'
 import { StepConfiguration } from './StepConfiguration'
 import { formatTriggerTime, TriggerSettings } from './TriggerSettings'
 import { VersionHistoryDialog } from './VersionHistoryDialog'
-import { activityLabels, activityTypes, builderApi, type ActivityType, type BuilderState, type Connection, type Definition, type Edge, type Outcome, manualTrigger, maxCoordinate, maxSteps, outcomeLabel, removeWorkflowEdge, sameEdge, stepName, stepOutcomes } from './builderApi'
+import { activityLabels, activityTypes, builderApi, loadBuilder, type ActivityType, type BuilderState, type Connection, type Definition, type Edge, type Outcome, manualTrigger, maxCoordinate, maxSteps, outcomeLabel, removeWorkflowEdge, sameEdge, stepName, stepOutcomes } from './builderApi'
 import './builder.css'
 
 export function WorkflowBuilderPage() {
@@ -19,14 +19,14 @@ export function WorkflowBuilderPage() {
 }
 
 function BuilderLoader({ id, backTo }: { id: string; backTo: string }) {
-  const { endSession } = useWorkspace()
+  const { account, endSession } = useWorkspace()
   const [saved, setSaved] = useState<BuilderState>()
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     const controller = new AbortController()
-    builderApi(id).load(controller.signal).then(data => {
+    loadBuilder(account.id, id, controller.signal, attempt === 0).then(data => {
       if (!controller.signal.aborted) setSaved(data)
     }).catch(reason => {
       if (controller.signal.aborted) return
@@ -35,7 +35,7 @@ function BuilderLoader({ id, backTo }: { id: string; backTo: string }) {
         ? 'Workflow not found.' : 'Could not load the workflow builder.')
     })
     return () => controller.abort()
-  }, [id, attempt, endSession])
+  }, [account.id, id, attempt, endSession])
 
   function reload() {
     setSaved(undefined)

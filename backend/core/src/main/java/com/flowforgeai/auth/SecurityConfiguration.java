@@ -22,6 +22,7 @@ import org.springframework.security.web.context.HttpSessionSecurityContextReposi
 import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy;
 import org.springframework.session.web.http.DefaultCookieSerializer;
+import tools.jackson.databind.json.JsonMapper;
 
 @Configuration
 class SecurityConfiguration {
@@ -84,7 +85,7 @@ class SecurityConfiguration {
     @Bean
     SecurityFilterChain authSecurity(
             HttpSecurity http, RequestLimits limits, ClientAddress addresses, HttpSessionSecurityContextRepository sessions,
-            ObjectProvider<ClientRegistrationRepository> googleClients, GoogleAccess googleAccess) {
+            ObjectProvider<ClientRegistrationRepository> googleClients, GoogleAccess googleAccess, AuthService auth, JsonMapper json) {
         http.securityContext(context -> context.securityContextRepository(sessions))
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers("/api/health", "/api/auth/csrf", "/api/auth/options", "/api/auth/signup", "/api/auth/login",
@@ -101,7 +102,16 @@ class SecurityConfiguration {
                         .loginPage("/login")
                         .loginProcessingUrl("/api/auth/login")
                         .usernameParameter("email")
-                        .successHandler((request, response, authentication) -> response.setStatus(204))
+                        .successHandler((request, response, authentication) -> {
+                            if (!"true".equals(request.getParameter("includeAccount"))) {
+                                response.setStatus(204);
+                                return;
+                            }
+                            var account = auth.account(authentication.getName());
+                            response.setContentType("application/json");
+                            response.setHeader("Cache-Control", "no-store");
+                            json.writeValue(response.getOutputStream(), new AuthController.UserView(account.id(), account.fullName(), account.email()));
+                        })
                         .failureHandler((request, response, ex) -> response.setStatus(401)))
                 .logout(logout -> logout.logoutUrl("/api/auth/logout")
                         .logoutSuccessHandler((request, response, authentication) -> response.setStatus(204)))
