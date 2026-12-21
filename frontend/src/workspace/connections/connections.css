@@ -1,11 +1,20 @@
-.flow-connections { display: grid; gap: 14px; max-width: 780px; }
+.flow-connections { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; max-width: 780px; }
 .flow-connections h2, .flow-connections h3, .flow-connections p { margin: 0; }
-.flow-connection-card { padding: 16px; border: 1px solid var(--workspace-line); border-radius: 13px; background: #fdfbff; }
+.flow-connection-card { min-width: 0; padding: 16px; border: 1px solid var(--workspace-line); border-radius: 13px; background: #fdfbff; }
 .flow-connection-title, .flow-connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .flow-connection-title { justify-content: space-between; }
 .flow-connection-title > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .flow-connection-title p { margin-top: 5px; color: var(--workspace-muted); font-size: 13px; }
-.flow-connection-form { display: grid; justify-items: start; gap: 9px; }
+.flow-connection-form { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 9px; }
 .flow-connection-title + .flow-connection-form { margin-top: 14px; }
 .flow-connection-form label { display: grid; width: min(100%, 410px); gap: 4px; font-size: 13px; font-weight: 650; }
-.flow-connection-form :is(input, select) { width: 100%; min-height: 37px; padding: 5px 9px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-ink); background: white; font: inherit; }
+.flow-connection-form :is(input, select) { min-width: 0; width: 100%; min-height: 37px; padding: 5px 9px; border: 1px solid var(--workspace-line); border-radius: 8px; color: var(--workspace-ink); background: white; font: inherit; }
+
+@media (max-width: 600px) {
+  .flow-connection-card { padding: 13px; }
+  .flow-connection-form label { width: 100%; }
+  .flow-connection-form :is(input, select) { min-height: 44px; font-size: 16px; }
+  .flow-connection-form > .workspace-primary { width: 100%; }
+  .flow-connection-actions { width: 100%; }
+  .flow-connection-actions .workspace-button { flex: 1 1 auto; min-height: 44px; padding-inline: 9px; font-size: 13px; }
+}

@@ -43,7 +43,7 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
     && !dependencies.some(edge => edge.from === node.id && edge.outcome === 'FAILURE'))
   const Icon = step ? activityIcons[step.type] : Settings2
 
-  return <aside className="builder-card builder-settings" aria-label="Step Configuration">
+  return <aside className="builder-card builder-settings" id="builder-step-configuration" aria-label="Step Configuration">
     <header className="builder-card-header"><h3><Settings2 size={18} aria-hidden="true" /> Step Configuration</h3></header>
     {!step ? <p className="builder-settings-empty">Select a step to configure it.</p> : <fieldset disabled={disabled}>
       <div className="builder-settings-type" title={activityLabels[step.type]}><Icon size={16} aria-hidden="true" /> {stepName(step)}</div>

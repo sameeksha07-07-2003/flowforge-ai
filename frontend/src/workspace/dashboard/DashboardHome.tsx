@@ -75,13 +75,16 @@ export function DashboardHome() {
       </section>
       <section className="flow-dashboard-section" aria-labelledby="dashboard-audit">
         <h3 id="dashboard-audit">Recent activity</h3>
-        {dashboard.recentActivity.length ? <div className="execution-history flow-dashboard-audit" role="region" aria-label="Workflow audit log" tabIndex={0}>
-          <table className="execution-table">
+        {dashboard.recentActivity.length ? <div className="execution-history flow-dashboard-audit" role="region" aria-label="Workflow audit log">
+          <table className="execution-table flow-dashboard-audit-table">
             <thead><tr><th scope="col">Action</th><th scope="col">Resource</th><th scope="col">Version</th><th scope="col">Changed by</th><th scope="col">Time</th></tr></thead>
             <tbody>{dashboard.recentActivity.map(event => <tr key={event.id}>
-              <td>{actionLabels[event.action]}</td><td><strong>{event.workflowName ?? event.connectionName}</strong>
-                {event.runId && <Link className="flow-dashboard-run-link" to={`/executions/${event.runId}`}>View run</Link>}</td><td>{event.version ?? '—'}</td>
-              <td>{event.actorName}</td><td><time dateTime={event.occurredAt}>{formatTime(event.occurredAt)}</time></td>
+              <td className="flow-audit-action">{actionLabels[event.action]}</td>
+              <td className="flow-audit-resource"><strong>{event.workflowName ?? event.connectionName}</strong>
+                {event.runId && <Link className="flow-dashboard-run-link" to={`/executions/${event.runId}`}>View run</Link>}</td>
+              <td className="flow-audit-version"><span className="flow-audit-label">Version </span>{event.version ?? '—'}</td>
+              <td className="flow-audit-actor"><span className="flow-audit-label">Changed by</span>{event.actorName}</td>
+              <td className="flow-audit-time"><span className="flow-audit-label">Time</span><time dateTime={event.occurredAt}>{formatTime(event.occurredAt)}</time></td>
             </tr>)}</tbody>
           </table>
         </div> : <p className="flow-dashboard-empty">Workflow, connection and execution changes will appear here.</p>}

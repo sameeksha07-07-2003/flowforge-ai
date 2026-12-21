@@ -14,13 +14,13 @@ const cardMid = 33
 export function ExecutionGraph({ data, selected, onSelect }: { data: Details; selected: string | null; onSelect: (stepId: string) => void }) {
   const frame = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
-  const [zoom, setZoom] = useState(true)
+  const [zoom, setZoom] = useState(() => !window.matchMedia('(max-width: 650px)').matches)
   const [available, setAvailable] = useState(0)
   const graph = data.definition
   const xOffset = 191 - Math.min(0, ...graph.nodes.map(step => step.x))
   const width = Math.max(300, ...graph.nodes.map(step => step.x + xOffset + cardWidth + 40))
   const height = Math.max(250, ...graph.nodes.map(step => step.y + 110))
-  const scale = zoom && available ? Math.max(.55, Math.min(1, available / width)) : 1
+  const scale = zoom && available ? Math.min(1, available / width) : 1
 
   useEffect(() => {
     const space = frame.current
@@ -67,13 +67,13 @@ export function ExecutionGraph({ data, selected, onSelect }: { data: Details; se
   const TriggerIcon = data.run.invocation === 'SCHEDULED' ? CalendarClock : Play
   const triggerStatus: ActivityStatus = data.run.startedAt ? 'SUCCEEDED'
     : data.run.status === 'SKIPPED' || data.run.status === 'CANCELED' ? data.run.status : 'PENDING'
-  return <section className="execution-panel" aria-label="Execution graph">
+  return <section className="execution-panel execution-graph-panel" aria-label="Execution graph">
     <header className="execution-panel-header"><h2><Network size={18} aria-hidden="true" /> Execution Flow</h2>
       {available > 0 && width > available && <button type="button" className="execution-quiet" onClick={() => setZoom(!zoom)}>
         <Maximize2 size={14} aria-hidden="true" /> {zoom ? 'Actual size' : 'Fit view'}
       </button>}
     </header>
-    <div className="execution-graph-viewport" ref={frame}>
+    <div className="execution-graph-viewport" ref={frame} tabIndex={0} role="region" aria-label="Scrollable execution graph">
       <div className="execution-graph-bounds" style={{ width: Math.ceil(width * scale), height: Math.ceil(height * scale) }}>
         <div className="execution-graph-plane" style={{ width, height, transform: `scale(${scale})` }}>
           <canvas ref={canvas} width={width} height={height} aria-hidden="true" />
@@ -97,6 +97,8 @@ export function ExecutionGraph({ data, selected, onSelect }: { data: Details; se
     </div>
     <footer className="execution-graph-legend">{(['SUCCESS', 'FAILURE', 'TRUE', 'FALSE'] as const)
       .filter(outcome => outcome === 'SUCCESS' || graph.edges.some(edge => edge.outcome === outcome))
-      .map(outcome => <span key={outcome} className={outcome.toLowerCase()}>● {outcomeLabel[outcome]} path</span>)}</footer>
+      .map(outcome => <span key={outcome} className={outcome.toLowerCase()}>● {outcomeLabel[outcome]} path</span>)}
+      {!zoom && width > available && <span className="execution-graph-scroll-hint">Swipe to explore</span>}
+    </footer>
   </section>
 }
