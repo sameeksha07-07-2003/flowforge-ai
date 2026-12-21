@@ -233,6 +233,14 @@ class AccountAccessTest {
         assertThat(me.body()).doesNotContain("passwordHash");
         assertThat(browser.post("/logout", Map.of(), true).statusCode()).isEqualTo(204);
         assertThat(browser.get("/me").statusCode()).isEqualTo(401);
+
+        var accountLogin = browser.login(email, PASSWORD, Map.of(), true);
+        assertThat(accountLogin.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(accountLogin.body())).isEqualTo(JSON.readTree(browser.get("/me").body()));
+        assertThat(accountLogin.body()).doesNotContain("passwordHash", PASSWORD);
+        assertThat(accountLogin.headers().firstValue("Cache-Control").orElse("")).contains("no-store");
+        assertThat(browser.post("/logout", Map.of(), true).statusCode()).isEqualTo(204);
+        assertThat(browser.get("/me").statusCode()).isEqualTo(401);
     }
 
     @Test
@@ -582,8 +590,13 @@ class AccountAccessTest {
         }
 
         HttpResponse<String> login(String email, String password, Map<String, String> headers) throws Exception {
+            return login(email, password, headers, false);
+        }
+
+        HttpResponse<String> login(String email, String password, Map<String, String> headers, boolean includeAccount) throws Exception {
             String form = "email=" + URLEncoder.encode(email, StandardCharsets.UTF_8)
-                    + "&password=" + URLEncoder.encode(password, StandardCharsets.UTF_8);
+                    + "&password=" + URLEncoder.encode(password, StandardCharsets.UTF_8)
+                    + (includeAccount ? "&includeAccount=true" : "");
             return send("POST", "/api/auth/login", form, "application/x-www-form-urlencoded", true, headers);
         }
 

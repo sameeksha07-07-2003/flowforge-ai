@@ -3,6 +3,7 @@ import { ChevronDown, CirclePlay, House, LogOut, Network, Plug, Search } from 'l
 import { Link, Navigate, NavLink, Outlet, useLocation, useOutletContext, useSearchParams } from 'react-router-dom'
 import { AuthError, type Account, authApi } from '../auth/api'
 import { Wordmark } from '../auth/AuthLayout'
+import { clearBuilderPrefetch } from './builder/builderApi'
 
 type WorkspaceContext = { account: Account; endSession: () => void }
 
@@ -10,11 +11,16 @@ export function useWorkspace() {
   return useOutletContext<WorkspaceContext>()
 }
 
-export function WorkspaceLayout() {
-  const [account, setAccount] = useState<Account | null>()
+export function WorkspaceLayout({ signedInAccount, clearSignedInAccount }: { signedInAccount?: Account; clearSignedInAccount: () => void }) {
+  const [account, setAccount] = useState<Account | null | undefined>(signedInAccount)
+  const receivedLoginAccount = useRef(signedInAccount !== undefined)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const endSession = useCallback(() => setAccount(null), [])
+  const endSession = useCallback(() => {
+    clearBuilderPrefetch()
+    clearSignedInAccount()
+    setAccount(null)
+  }, [clearSignedInAccount])
   const { pathname } = useLocation()
   const workflows = pathname.replace(/\/+$/, '') === '/workflows'
   const builder = /^\/workflows\/[^/]+\/builder\/?$/.test(pathname)
@@ -23,14 +29,20 @@ export function WorkspaceLayout() {
   const connections = pathname.replace(/\/+$/, '') === '/connections'
 
   useEffect(() => {
+    if (receivedLoginAccount.current) {
+      clearSignedInAccount()
+      return
+    }
     let current = true
     authApi.me().then(user => { if (current) setAccount(user) }).catch(reason => {
       if (!current) return
-      if (reason instanceof AuthError && reason.status === 401) setAccount(null)
+      if (reason instanceof AuthError && reason.status === 401) endSession()
       else setError(reason instanceof Error ? reason.message : 'Could not load your account.')
     })
     return () => { current = false }
-  }, [attempt])
+  }, [attempt, clearSignedInAccount, endSession])
+
+  useEffect(() => () => clearBuilderPrefetch(), [])
 
   if (account === null) return <Navigate to="/login" replace />
   if (!account) return <main className="workspace-loading">

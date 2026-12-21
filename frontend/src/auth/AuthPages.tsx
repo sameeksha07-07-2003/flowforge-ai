@@ -1,8 +1,8 @@
-import { type FormEvent, type HTMLInputTypeAttribute, type ReactNode, useEffect, useState } from 'react'
+import { type FormEvent, type HTMLInputTypeAttribute, type ReactNode, useEffect, useRef, useState } from 'react'
 import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, UserRound } from 'lucide-react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import googleIcon from '../assets/google-mark.png'
-import { AuthError, type AuthOptions, authApi } from './api'
+import { AuthError, type Account, type AuthOptions, type LoginCsrf, authApi } from './api'
 import { AuthLayout } from './AuthLayout'
 
 const newPasswordRules = {
@@ -62,7 +62,7 @@ function Notice({ children, success = false }: { children: ReactNode; success?: 
   return <p className={success ? 'notice success' : 'notice'} role={success ? 'status' : 'alert'}>{children}</p>
 }
 
-export function CredentialsPage({ signup = false }: { signup?: boolean }) {
+export function CredentialsPage({ signup = false, onSignedIn }: { signup?: boolean; onSignedIn?: (account: Account) => void }) {
   const navigate = useNavigate()
   const [query] = useSearchParams()
   const [options, setOptions] = useState<AuthOptions>()
@@ -74,6 +74,7 @@ export function CredentialsPage({ signup = false }: { signup?: boolean }) {
   const [fields, setFields] = useState<Record<string, string>>({})
   const [error, setError] = useState('')
   const [googleError, setGoogleError] = useState('')
+  const preparedLogin = useRef<{ started: number; token: Promise<LoginCsrf | undefined> }>(null)
   const callbackError = query.get('auth')
   const finishingGoogleSignup = signup && callbackError === 'terms'
   const externalNotice = callbackError === 'existing' ? 'Use your existing sign-in method for this email address.'
@@ -84,8 +85,11 @@ export function CredentialsPage({ signup = false }: { signup?: boolean }) {
   useEffect(() => {
     let active = true
     authApi.options().then(value => { if (active) setOptions(value) }).catch(() => {})
+    if (!signup && !preparedLogin.current) {
+      preparedLogin.current = { started: Date.now(), token: authApi.prepareLogin().catch(() => undefined) }
+    }
     return () => { active = false }
-  }, [])
+  }, [signup])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -105,7 +109,11 @@ export function CredentialsPage({ signup = false }: { signup?: boolean }) {
           navigate('/login?registered=1', { replace: true })
         }
       } else {
-        await authApi.login(email, password)
+        const preparation = preparedLogin.current
+        preparedLogin.current = null
+        const token = preparation && Date.now() - preparation.started < 60_000 ? await preparation.token : undefined
+        const account = await authApi.login(email, password, token)
+        if (account) onSignedIn?.(account)
         navigate('/dashboard', { replace: true })
       }
     } catch (reason) {

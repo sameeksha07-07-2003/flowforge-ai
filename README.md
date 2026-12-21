@@ -50,6 +50,8 @@ If port 5173 is occupied, pick a free port with `npm.cmd run dev -- --port 5174`
 
 When Google or Resend configuration is missing, the corresponding control displays a configuration message. Use the provider dashboards for live credentials and keep them in the local environment or a hosted secret store.
 
+The password login page prepares a CSRF token while the user enters credentials. The browser can request an account response with `includeAccount=true` on login and initialize the workspace immediately from that authenticated response. Clients that omit the field still receive HTTP 204. A direct workspace visit or refresh continues to verify the server session through `/api/auth/me`. The workflow list starts a short-lived, account-scoped builder request on hover or keyboard focus and reuses it on navigation. This avoids a redundant fetch while preserving the existing draft revision checks and ownership validation.
+
 ### Shared request limits
 
 The API uses PostgreSQL to keep request budgets consistent across backend instances and restarts. Each window starts with the first request. An atomic update reserves one request, and the database clock determines when the window expires. Exceeded budgets return HTTP 429 with `Retry-After` in seconds. The frontend displays the waiting time and delays automatic execution polling. A database error while checking a budget produces HTTP 503 for the protected request, and an expiry index supports periodic cleanup. The rate-limit table stores hashed subject keys and counters.
