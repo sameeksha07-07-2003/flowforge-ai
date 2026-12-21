@@ -64,9 +64,19 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
   const activity = data?.steps.find(step => step.stepId === selection)
   const attempts = data?.attempts.filter(attempt => attempt.stepId === selection) ?? []
 
-  function selectStep(stepId: string) {
+  function selectStep(stepId: string, reveal = false) {
     setSelected(stepId)
     setDetailsOpen(true)
+    if (reveal && window.matchMedia('(max-width: 870px)').matches) {
+      window.requestAnimationFrame(() => document.getElementById('execution-activity-details')?.scrollIntoView({ block: 'nearest' }))
+    }
+  }
+
+  function showLogs() {
+    setView('Logs')
+    if (window.matchMedia('(max-width: 870px)').matches) {
+      window.requestAnimationFrame(() => document.getElementById('execution-payload')?.scrollIntoView({ block: 'nearest' }))
+    }
   }
 
   async function update(action: 'cancel' | 'resume') {
@@ -110,30 +120,11 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
       {data.run.detail && <p className={`builder-feedback${data.run.status === 'FAILED' ? ' builder-feedback-error' : ''}`}>{data.run.detail}</p>}
 
       <div className="execution-details-layout" data-inspector-open={detailsOpen}>
-        <div className="execution-detail-main">
-          <nav className="execution-views" aria-label="Run information">
-            {views.map(name => <button key={name} type="button" aria-pressed={name === view} onClick={() => setView(name)}>{name}</button>)}
-          </nav>
-          {view === 'Execution Details' ? <>
-            <ExecutionGraph data={data} selected={selection} onSelect={selectStep} />
-            <section className="execution-panel">
-              <header className="execution-panel-header"><h2><Logs size={18} aria-hidden="true" /> Step Details</h2></header>
-              <div className="execution-step-scroll"><table className="execution-step-table">
-                <thead><tr><th>Activity</th><th>Status</th><th className="execution-step-timing">Started At</th>
-                  <th className="execution-step-timing">Duration</th><th>Attempts</th></tr></thead>
-                <tbody>{data.definition.nodes.map(step => {
-                  const state = data.steps.find(item => item.stepId === step.id)
-                  return <tr key={step.id} data-selected={step.id === selection}>
-                    <td><button type="button" aria-pressed={selection === step.id} onClick={() => selectStep(step.id)}>{stepName(step)}</button></td>
-                    <td><RunStatusBadge status={state?.status ?? (data.run.status === 'SKIPPED' ? 'SKIPPED' : 'PENDING')} /></td>
-                    <td className="execution-step-timing">{formatTime(state?.startedAt ?? null)}</td>
-                    <td className="execution-step-timing">{duration(state?.startedAt ?? null, state?.finishedAt ?? null, live)}</td>
-                    <td>{state?.attemptCount ?? 0}</td>
-                  </tr>
-                })}</tbody>
-              </table></div>
-            </section>
-          </> : <section className="execution-panel execution-payload">
+        <nav className="execution-views" aria-label="Run information">
+          {views.map(name => <button key={name} type="button" aria-pressed={name === view} onClick={() => setView(name)}>{name}</button>)}
+        </nav>
+        {view === 'Execution Details' ? <ExecutionGraph data={data} selected={selection} onSelect={selectStep} />
+          : <section className="execution-panel execution-payload" id="execution-payload">
             <header className="execution-panel-header"><h2><FileText size={17} aria-hidden="true" /> {view} · {current ? stepName(current) : 'Activity'}</h2></header>
             {view === 'Inputs' && current && <ActivityInputs step={current} nodes={data.definition.nodes} />}
             {view === 'Outputs' && <>{activity?.responseStatus ? <p>HTTP {activity.responseStatus}</p>
@@ -141,10 +132,26 @@ function RunDetailsPage({ id, back }: { id: string; back: string }) {
               {activity?.outputPreview && <pre>{activity.outputPreview}</pre>}</>}
             {view === 'Logs' && <AttemptList attempts={attempts} />}
           </section>}
-        </div>
         {detailsOpen && <ActivityDetails step={current} activity={activity} attempts={attempts} live={live}
           canResume={data.run.status === 'FAILED' && activity?.status === 'FAILED' && current?.type === 'API_CALL' && ['GET', 'HEAD'].includes(current.config.method)}
-          busy={request} onResume={() => void update('resume')} onLogs={() => setView('Logs')} onClose={() => setDetailsOpen(false)} />}
+          busy={request} onResume={() => void update('resume')} onLogs={showLogs} onClose={() => setDetailsOpen(false)} />}
+        {view === 'Execution Details' && <section className="execution-panel execution-step-panel">
+          <header className="execution-panel-header"><h2><Logs size={18} aria-hidden="true" /> Step Details</h2></header>
+          <div className="execution-step-scroll"><table className="execution-step-table">
+            <thead><tr><th>Activity</th><th>Status</th><th className="execution-step-timing">Started At</th>
+              <th className="execution-step-timing">Duration</th><th>Attempts</th></tr></thead>
+            <tbody>{data.definition.nodes.map(step => {
+              const state = data.steps.find(item => item.stepId === step.id)
+              return <tr key={step.id} data-selected={step.id === selection}>
+                <td><button type="button" aria-pressed={selection === step.id} onClick={() => selectStep(step.id, true)}>{stepName(step)}</button></td>
+                <td><RunStatusBadge status={state?.status ?? (data.run.status === 'SKIPPED' ? 'SKIPPED' : 'PENDING')} /></td>
+                <td className="execution-step-timing"><span className="execution-step-label">Started at</span>{formatTime(state?.startedAt ?? null)}</td>
+                <td className="execution-step-timing"><span className="execution-step-label">Duration</span>{duration(state?.startedAt ?? null, state?.finishedAt ?? null, live)}</td>
+                <td><span className="execution-step-label">Attempts</span>{state?.attemptCount ?? 0}</td>
+              </tr>
+            })}</tbody>
+          </table></div>
+        </section>}
       </div>
     </>}
   </section>
@@ -182,7 +189,7 @@ function ActivityDetails({ step, activity, attempts, live, canResume, busy, onRe
   step: Step | undefined; activity: Activity | undefined; attempts: Attempt[]; live: boolean; canResume: boolean;
   busy: boolean; onResume: () => void; onLogs: () => void; onClose: () => void;
 }) {
-  return <aside className="execution-panel execution-activity" aria-label="Activity Details">
+  return <aside className="execution-panel execution-activity" id="execution-activity-details" aria-label="Activity Details">
     <header className="execution-panel-header"><h2><Network size={18} aria-hidden="true" /> Activity Details</h2>
       <button type="button" className="execution-quiet" aria-label="Close activity details" onClick={onClose}><X size={15} aria-hidden="true" /></button>
     </header>

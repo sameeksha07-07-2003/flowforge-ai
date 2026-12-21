@@ -50,7 +50,7 @@
   background: #fbf8ff;
   border-bottom: 1px solid var(--workspace-line);
 }
-.workspace-header h1 { margin: 0 auto 0 0; font-size: clamp(22px, 2.5vw, 30px); letter-spacing: -.045em; }
+.workspace-header h1 { min-width: 0; margin: 0 auto 0 0; font-size: clamp(22px, 2.5vw, 30px); letter-spacing: -.045em; overflow-wrap: anywhere; }
 .workspace-search {
   display: flex;
   align-items: center;
@@ -67,9 +67,9 @@
 .workspace-search input { border: 0; outline: 0; min-width: 0; width: 100%; height: 41px; background: transparent; color: var(--workspace-ink); font-size: 14px; }
 .workspace-search input::placeholder { color: #685984; }
 .workspace-search kbd { white-space: nowrap; background: #e9def9; border-radius: 7px; padding: 3px 6px; color: #4e3870; font-size: 11px; }
-.workspace-profile { position: relative; }
+.workspace-profile { position: relative; flex-shrink: 0; }
 .workspace-profile-trigger { display: flex; align-items: center; gap: 9px; padding: 0; color: inherit; border: 0; background: none; font-weight: 680; }
-.workspace-avatar { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 50%; background: linear-gradient(140deg, #a65bf1, #7337dc); color: white; font-size: 14px; }
+.workspace-avatar { display: grid; place-items: center; flex-shrink: 0; width: 42px; height: 42px; border-radius: 50%; background: linear-gradient(140deg, #a65bf1, #7337dc); color: white; font-size: 14px; }
 .workspace-profile-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-profile-panel {
   z-index: 5;
@@ -88,7 +88,7 @@
 .workspace-profile-logout { display: flex; align-items: center; gap: 10px; width: 100%; border: 0; background: #fff; color: #a12541; border-radius: 8px; margin-top: 5px; padding: 10px; font-weight: 650; }
 .workspace-profile-logout:hover { background: #fdf0f2; }
 .workspace-profile-panel .workspace-error { padding-inline: 10px; }
-.workspace-content { display: grid; gap: 21px; max-width: 1550px; margin: 0 auto; padding: 18px 27px 38px; }
+.workspace-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 21px; max-width: 1550px; margin: 0 auto; padding: 18px 27px 38px; }
 .workspace-loading { display: grid; justify-items: start; align-content: start; gap: 14px; max-width: 980px; margin: auto; padding: 36px 23px; }
 
 .workspace-hero {
@@ -126,7 +126,7 @@
 .workspace-stat-draft { --stat-bg: #fff4e8; --stat-icon: #fce5ca; --stat-color: #9a520c; }
 .workspace-stat-inactive { --stat-bg: #f0edf7; --stat-icon: #e4def1; --stat-color: #55446e; }
 .workspace-stat-icon { flex: 0 0 auto; display: grid; place-items: center; width: 47px; height: 47px; border-radius: 50%; color: var(--stat-color); background: var(--stat-icon); }
-.workspace-stat div { display: grid; gap: 5px; }
+.workspace-stat div { display: grid; min-width: 0; gap: 5px; overflow-wrap: anywhere; }
 .workspace-stat div span { color: #443655; font-size: 13px; font-weight: 650; }
 .workspace-stat strong { font-variant-numeric: tabular-nums; font-size: 25px; line-height: 1; }
 
@@ -180,20 +180,20 @@
 .workspace-inline-error { color: #a12541; margin: 0; font-size: 14px; }
 .workspace-inline-error button { color: #5927ce; background: none; border: 0; text-decoration: underline; }
 
-.workflow-dialog { width: min(530px, calc(100% - 28px)); border: 1px solid #e6d8f6; border-radius: 20px; background: #fdfaff; color: #23163c; padding: 0; box-shadow: 0 22px 76px #1a0b3c55; }
+.workflow-dialog { width: min(530px, calc(100% - 28px)); max-height: calc(100dvh - 28px); overflow: auto; border: 1px solid #e6d8f6; border-radius: 20px; background: #fdfaff; color: #23163c; padding: 0; box-shadow: 0 22px 76px #1a0b3c55; }
 .workflow-dialog::backdrop { background: #1d12385e; }
 .workflow-dialog-header { background: linear-gradient(120deg, #f7f0ff, #ede1f9); padding: 19px 20px; display: flex; align-items: center; gap: 12px; }
 .workflow-dialog-delete .workflow-dialog-header { background: linear-gradient(120deg, #fff3f6, #fce3e9); }
 .workflow-dialog-icon { display: grid; place-items: center; width: 45px; height: 45px; border-radius: 12px; background: #e9d7fd; color: #641ee0; flex: 0 0 auto; }
 .workflow-dialog-delete .workflow-dialog-icon { background: #f9d8e1; color: #b9203b; }
-.workflow-dialog-header h2 { font-size: 23px; letter-spacing: -.03em; margin: 0 auto 0 0; }
-.workflow-dialog-close { display: grid; place-items: center; color: inherit; background: none; border: 0; border-radius: 9px; width: 35px; height: 35px; }
+.workflow-dialog-header h2 { min-width: 0; font-size: 23px; letter-spacing: -.03em; margin: 0 auto 0 0; overflow-wrap: anywhere; }
+.workflow-dialog-close { display: grid; place-items: center; flex-shrink: 0; color: inherit; background: none; border: 0; border-radius: 9px; width: 35px; height: 35px; }
 .workflow-dialog-close:hover:not(:disabled) { background: #fff9; }
 .workflow-dialog-body { display: grid; gap: 7px; padding: 15px 20px 18px; overflow-wrap: anywhere; }
 .workflow-dialog-body p { margin: 0; line-height: 1.5; color: #59466f; }
 .workflow-dialog-body label { color: #2c1b46; font-weight: 720; margin-top: 9px; font-size: 14px; }
 .workflow-dialog-body label span { color: #6e607f; font-weight: 500; }
-.workflow-dialog-body input, .workflow-dialog-body textarea { display: block; width: 100%; padding: 10px 12px; border: 1px solid #ccbaec; border-radius: 10px; color: #23163c; font: inherit; background: white; }
+.workflow-dialog-body input, .workflow-dialog-body textarea { display: block; min-width: 0; width: 100%; padding: 10px 12px; border: 1px solid #ccbaec; border-radius: 10px; color: #23163c; font: inherit; background: white; }
 .workflow-dialog-body textarea { resize: vertical; }
 .workflow-dialog-body :is(input, textarea):focus-visible { outline: 2px solid #8b58e7; outline-offset: 1px; }
 .workflow-dialog-body [aria-invalid='true'] { border-color: #c32448; }
@@ -203,6 +203,9 @@
 @media (max-width: 1080px) {
   .workspace-shell { grid-template-columns: 185px minmax(0, 1fr); }
   .workspace-sidebar { padding-inline: 9px; }
+  .workspace-brand .wordmark { font-size: 18px; gap: 8px; }
+  .workspace-brand .brand-mark { width: 30px; height: 30px; }
+  .workspace-sidebar nav > * { font-size: 13px; gap: 8px; padding-inline: 10px; }
   .workspace-header, .workspace-content { padding-inline: 18px; }
   .workspace-stat { gap: 8px; padding: 10px; }
   .workspace-stat-icon { width: 38px; height: 38px; }
@@ -215,7 +218,7 @@
   .workspace-sidebar { position: static; height: auto; padding: 10px 13px; }
   .workspace-brand { display: inline-block; margin-bottom: 5px; padding: 2px 3px; }
   .workspace-brand .brand-mark { width: 30px; height: 30px; }
-  .workspace-sidebar nav { display: flex; gap: 6px; }
+  .workspace-sidebar nav { display: flex; flex-wrap: wrap; gap: 6px; }
   .workspace-sidebar nav > * { padding: 6px 9px; font-size: 13px; min-height: 36px; gap: 6px; }
   .workspace-sidebar nav svg { width: 17px; height: 17px; }
   .workspace-sidebar nav [aria-disabled] { display: none; }
@@ -233,15 +236,54 @@
   .workspace-table th, .workspace-table td { padding-inline: 10px; }
 }
 
-@media (max-width: 600px) {
-  .workspace-table { min-width: 0; table-layout: fixed; }
-  .workspace-table td:first-child { width: auto; }
-  .workspace-table th:nth-child(2) { width: 73px; }
-  .workspace-table th:last-child { width: 91px; }
-  .workspace-table .workspace-desktop-date, .workspace-workflow-name .workspace-workflow-icon { display: none; }
+@media (max-width: 1000px) {
+  .workspace-table { display: block; min-width: 0; }
+  .workspace-table thead, .workspace-table .workspace-desktop-date { display: none; }
+  .workspace-table tbody { display: grid; gap: 9px; padding: 9px; }
+  .workspace-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--workspace-line);
+    border-radius: 11px;
+    background: #fff;
+  }
+  .workspace-table tbody td, .workspace-table tbody tr + tr td { display: block; min-width: 0; border: 0; padding: 0; white-space: normal; }
+  .workspace-table td:first-child { grid-column: 1 / -1; width: auto; }
+  .workspace-table td:nth-child(2) { grid-column: 1; }
+  .workspace-table td:last-child { grid-column: 2; justify-self: end; }
+  .workspace-workflow-name { align-items: start; }
   .workspace-mobile-date { display: block; color: var(--workspace-muted); font-size: 11px; margin-top: 4px; }
-  .workspace-table th, .workspace-table td { padding-inline: 7px; }
-  .workspace-status { padding-inline: 5px; gap: 4px; font-size: 11px; }
+  .workspace-builder-link { min-height: 32px; font-size: 13px; }
+  .workspace-row-actions button { width: 40px; height: 40px; }
+  .workspace-status { width: fit-content; max-width: 100%; flex-wrap: wrap; }
+}
+
+@media (max-width: 600px) {
+  .workspace-sidebar nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .workspace-sidebar nav > * { flex-direction: column; justify-content: center; gap: 4px; min-height: 52px; padding: 6px 2px; text-align: center; white-space: normal; font-size: 11px; }
+  .workspace-sidebar nav svg { width: 20px; height: 20px; }
+  .workspace-brand { margin-bottom: 8px; }
+  .workspace-header { flex-wrap: nowrap; }
+  .workspace-header:has(.workspace-search) { flex-wrap: wrap; }
+  .workspace-profile-name { display: none; }
+  .workspace-profile-trigger { gap: 5px; }
+  .workspace-search input { font-size: 16px; }
+  .workspace-hero-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .workspace-button { min-height: 44px; }
+  .workspace-stat { gap: 7px; padding: 10px 8px; }
+  .workspace-stat-icon { width: 33px; height: 33px; }
+  .workspace-stat div span { font-size: 12px; }
+  .workflow-dialog-header { padding: 14px; gap: 9px; }
+  .workflow-dialog-header h2 { font-size: 20px; }
+  .workflow-dialog-icon { width: 37px; height: 37px; }
+  .workflow-dialog-close { width: 42px; height: 42px; }
+  .workflow-dialog-body { padding-inline: 14px; }
+  .workflow-dialog-body :is(input, textarea) { font-size: 16px; }
+  .workflow-dialog-actions { padding: 0 14px 14px; }
+  .workflow-dialog-actions .workspace-button { flex: 1 1 auto; padding-inline: 10px; white-space: normal; }
 }
 
 @media (max-width: 365px) {

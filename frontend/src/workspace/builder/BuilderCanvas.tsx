@@ -1,5 +1,5 @@
 import { type DragEvent, type KeyboardEvent, type PointerEvent, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { GripVertical, Hand, LayoutGrid, Maximize2, Minimize2, Minus, Network, Plus, Scan, Trash2 } from 'lucide-react'
+import { GripVertical, Hand, LayoutGrid, Maximize2, Minimize2, Minus, Network, Plus, Scan, Settings2, Trash2 } from 'lucide-react'
 import { type ActivityType, type Connection, type Definition, type Edge, type Outcome, type Step, activityLabels, activityTypes, maxCoordinate, outcomeLabel, sameEdge, stepName, stepOutcomes, upperOutcome } from './builderApi'
 import { activityIcons } from './activityIcons'
 import { drawWire, pickWire, type Point, wireGeometry } from './wireGeometry'
@@ -49,6 +49,7 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
   const [scroll, setScroll] = useState<Point>({ x: 0, y: 0 })
   const [extraBounds, setExtraBounds] = useState({ width: 0, height: 0 })
   const [zoom, setZoom] = useState<number>()
+  const firstView = useRef(true)
   const zoomCenter = useRef<Point | null>(null)
   const [dragScale, setDragScale] = useState<number>()
   const [panMode, setPanMode] = useState(false)
@@ -121,8 +122,12 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
   useLayoutEffect(() => {
     const element = viewport.current
     if (!element || !viewportSize.width || !viewportSize.height || zoom !== undefined) return
-    setZoom(fitScale)
-    element.scrollTo(graphLeft * fitScale, graphTop * fitScale)
+    // On small touch screens start with readable nodes. Fit view remains available for an overview.
+    const initialScale = firstView.current && window.matchMedia('(max-width: 650px)').matches
+      ? Math.max(.9, fitScale) : fitScale
+    firstView.current = false
+    setZoom(initialScale)
+    element.scrollTo(graphLeft * initialScale, graphTop * initialScale)
   }, [zoom, fitScale, graphLeft, graphTop, viewportSize, viewport])
 
   useLayoutEffect(() => {
@@ -471,6 +476,9 @@ export function BuilderCanvas({ definition, selected, selectedEdge, connecting, 
       </div>
       <button className="builder-icon-button builder-fit-button" type="button" onClick={fitCanvas}
         disabled={dragScale !== undefined || !!draggingWire || panning} title="Fit steps to the canvas"><Scan size={16} aria-hidden="true" /> Fit view</button>
+      {selected && !expanded && <button className="builder-icon-button builder-configure-button" type="button"
+        onClick={() => document.getElementById('builder-step-configuration')?.scrollIntoView({ block: 'start' })}
+        aria-controls="builder-step-configuration"><Settings2 size={16} aria-hidden="true" /> Configure</button>}
     </footer>}
   </section>
 }
