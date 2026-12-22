@@ -68,9 +68,10 @@ class ConnectionController {
             return new TestResult(response.succeeded(), response.succeeded() ? "The API returned a successful response." : response.detail());
         }
         if (form.recipient() == null || form.recipient().isBlank()) throw WorkflowConnections.badRequest("Enter a test recipient.");
-        var response = providers.send(form.recipient(), "FlowForge connection test", "This message verifies your saved Resend connection.",
+        String provider = access.connection().kind() == WorkflowConnections.Kind.GMAIL ? "Gmail" : "Resend";
+        var response = providers.send(form.recipient(), "FlowForge connection test", "This message verifies your saved " + provider + " connection.",
                 "flowforge/connection-test/" + UUID.randomUUID(), access);
-        return new TestResult(response.succeeded(), response.succeeded() ? "Resend accepted the test email. Check your inbox." : response.detail());
+        return new TestResult(response.succeeded(), response.succeeded() ? provider + " accepted the test email. Check your inbox." : response.detail());
     }
 
     record Create(@NotNull WorkflowConnections.Kind kind, @NotBlank @Size(max = 80) String name,

@@ -55,7 +55,7 @@ class AuthController {
 
     @GetMapping("/options")
     AuthOptions options() {
-        return new AuthOptions(properties.googleEnabled(), properties.passwordResetEnabled(), properties.policyVersion(),
+        return new AuthOptions(properties.googleEnabled(), recovery.configured(), properties.policyVersion(),
                 properties.termsUrl().isBlank() ? "/terms" : properties.termsUrl(),
                 properties.privacyUrl().isBlank() ? "/privacy" : properties.privacyUrl());
     }
@@ -86,7 +86,7 @@ class AuthController {
 
     @PostMapping("/forgot-password")
     ResponseEntity<Void> forgotPassword(@Valid @RequestBody ForgotPassword form) {
-        if (!properties.passwordResetEnabled()) {
+        if (!recovery.configured()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Password recovery is not configured yet.");
         }
         try {

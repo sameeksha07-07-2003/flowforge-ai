@@ -23,12 +23,15 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
   const [outcome, setOutcome] = useState<Outcome>('SUCCESS')
   const [connections, setConnections] = useState<SavedConnection[]>([])
   const [connectionsError, setConnectionsError] = useState(false)
-  const connectionKind = step?.type === 'API_CALL' ? 'API' : step?.type === 'SEND_EMAIL' ? 'RESEND' : null
+  const connectionKind = step?.type === 'API_CALL' ? 'API' : step?.type === 'SEND_EMAIL' ? 'EMAIL' : null
   useEffect(() => {
     if (!connectionKind) return
     const abort = new AbortController()
     connectionsApi.list(abort.signal).then(result => {
-      if (!abort.signal.aborted) setConnections(result.items.filter(connection => connection.kind === connectionKind))
+      if (!abort.signal.aborted) {
+        setConnections(result.items.filter(connection => connectionKind === 'API' ? connection.kind === 'API' : connection.kind === 'RESEND' || connection.kind === 'GMAIL'))
+        setConnectionsError(false)
+      }
     }).catch(() => { if (!abort.signal.aborted) setConnectionsError(true) })
     return () => abort.abort()
   }, [connectionKind])
@@ -80,6 +83,7 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
             <option value={step.config.connectionId}>Saved connection unavailable</option>}
           {connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name} · {connection.scope}</option>)}
         </select>
+        {connectionKind === 'EMAIL' && <small className="builder-setting-hint">Connect your Gmail account in Connections, then select it here.</small>}
         {connectionsError && <small className="builder-setting-hint">Could not load saved connections.</small>}
       </>}
       {step.type === 'DATA_PROCESS' && <MappingFields mappings={step.config.mappings ?? []} issue={issue}

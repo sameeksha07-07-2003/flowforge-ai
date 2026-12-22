@@ -4,7 +4,9 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
+import com.flowforgeai.mail.GmailMailSender;
 import jakarta.validation.Validation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -16,6 +18,7 @@ import org.springframework.web.client.RestClient;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
 
 class WorkflowActivityProvidersTest {
     @Test
@@ -24,7 +27,7 @@ class WorkflowActivityProvidersTest {
         var json = new JsonMapper();
         var builder = RestClient.builder();
         var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
-                "ollama", "", "", "qwen2.5:1.5b", "http://127.0.0.1:11434", "", "", "");
+                "ollama", "", "", "qwen2.5:1.5b", "http://127.0.0.1:11434", "", "", "", mock(GmailMailSender.class), "resend", "");
         try (var factory = Validation.buildDefaultValidatorFactory()) {
             var generator = new WorkflowDraftGenerator(providers, json, factory.getValidator());
             var simple = generator.generate("Fetch https://jsonplaceholder.typicode.com/posts/1 and summarize its title and body in two short sentences.").definition();
@@ -119,7 +122,7 @@ class WorkflowActivityProvidersTest {
             var cloudflare = new CloudflareWorkflowAi(builder, json, "0123456789abcdef0123456789abcdef", "test-cloudflare",
                     "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
             var providers = new WorkflowActivityProviders(builder, cloudflare, provider, "test-openai", "test-model", "qwen2.5:1.5b",
-                    "http://127.0.0.1:11434", "", "", "");
+                    "http://127.0.0.1:11434", "", "", "", mock(GmailMailSender.class), "resend", "");
             var result = providers.generateStructured("Account blocked", "Classify the input.", schema, 800);
             assertThat(result.succeeded()).as(provider).isTrue();
             assertThat(result.output()).isEqualTo(output);
@@ -143,7 +146,7 @@ class WorkflowActivityProvidersTest {
             var cloudflare = new CloudflareWorkflowAi(builder, json, "0123456789abcdef0123456789abcdef", "test-cloudflare",
                     "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
             var providers = new WorkflowActivityProviders(builder, cloudflare, provider, "test-openai", "test-model", "qwen2.5:1.5b",
-                    "http://127.0.0.1:11434", "", "", "");
+                    "http://127.0.0.1:11434", "", "", "", mock(GmailMailSender.class), "resend", "");
             var result = providers.generateStructured("Source", "Classify", schema, 800);
             assertThat(result.succeeded()).isFalse();
             assertThat(result.output()).isNull();
@@ -167,7 +170,7 @@ class WorkflowActivityProvidersTest {
         });
         var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
                 "ollama", "test-openai-key", "cloud-model", "qwen2.5:1.5b",
-                "http://127.0.0.1:11434", "", "", "");
+                "http://127.0.0.1:11434", "", "", "", mock(GmailMailSender.class), "resend", "");
         var result = providers.generateDraft("Build a draft", "Return a JSON object", json.readTree("{}"),
                 json.readTree("{\"type\":\"object\"}"));
         assertThat(result.succeeded()).isTrue();
@@ -193,7 +196,7 @@ class WorkflowActivityProvidersTest {
         });
         var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
                 "ollama", "test-openai-key", "cloud-model", "qwen2.5:1.5b",
-                "http://127.0.0.1:11434", "", "", "");
+                "http://127.0.0.1:11434", "", "", "", mock(GmailMailSender.class), "resend", "");
 
         var result = providers.summarize("Three orders today.", "Use one sentence.");
 
@@ -227,11 +230,50 @@ class WorkflowActivityProvidersTest {
         });
         var cloudflare = new CloudflareWorkflowAi(builder, json, account, "test-workers-ai-token", model);
         var providers = new WorkflowActivityProviders(builder, cloudflare, "cloudflare", "unused-openai-key",
-                "cloud-model", "local-model", "http://127.0.0.1:11434", "", "", "");
+                "cloud-model", "local-model", "http://127.0.0.1:11434", "", "", "", mock(GmailMailSender.class), "resend", "");
 
         assertThat(providers.summarize("Three orders today.", "Use one sentence.").output()).isEqualTo("Three orders arrived.");
         var draft = providers.generateDraft("Build a draft", "Return JSON", json.readTree("{}"), json.readTree("{\"type\":\"object\"}"));
         assertThat(draft.succeeded()).isTrue();
         assertThat(json.readTree(draft.output()).path("name").asText()).isEqualTo("Summary demo");
+    }
+
+    @Test
+    void serverGmailWorksForAuthorizedOwnerOnlyAndPreservesSavedResendConnections() {
+        var json = new JsonMapper();
+        UUID owner = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        var gmail = mock(GmailMailSender.class);
+        when(gmail.configured()).thenReturn(true);
+        when(gmail.send("recipient@yahoo.com", "Summary", "Hello"))
+                .thenReturn(new GmailMailSender.Delivery(200, "gmail-receipt", null));
+        var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
+            assertThat(request.getURI()).isEqualTo(URI.create("https://api.resend.com/emails"));
+            assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer saved-test-key");
+            var response = new MockClientHttpResponse("{\"id\":\"resend-receipt\"}".getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+            response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return response;
+        });
+        var providers = new WorkflowActivityProviders(builder, new CloudflareWorkflowAi(builder, json, "", "", ""),
+                "openai", "", "", "local", "http://127.0.0.1:11434", "", "", "", gmail, "gmail", owner.toString());
+        var graph = json.readValue("""
+                {"nodes":[{"id":"a44dd45f-9d90-4669-856d-f6c12fd575ec","type":"SEND_EMAIL","x":0,"y":0,
+                "config":{"name":"Send","recipient":"recipient@yahoo.com","subject":"Summary","message":"Hello"}}],"edges":[]}
+                """, WorkflowDefinition.class);
+
+        assertThat(providers.configurationIssues(owner, graph)).isEmpty();
+        assertThat(providers.configurationIssues(other, graph)).hasSize(1);
+        assertThat(providers.send(other, "recipient@yahoo.com", "Summary", "Hello", "run/step").succeeded()).isFalse();
+        verify(gmail, never()).send(anyString(), anyString(), anyString());
+        var sent = providers.send(owner, "recipient@yahoo.com", "Summary", "Hello", "run/step");
+        assertThat(sent.succeeded()).isTrue();
+        assertThat(sent.output()).contains("Accepted by Gmail", "gmail-receipt");
+        verify(gmail).send("recipient@yahoo.com", "Summary", "Hello");
+
+        var connection = new WorkflowConnections.Connection(UUID.randomUUID(), "Saved", WorkflowConnections.Kind.RESEND, "sender@example.com");
+        var resend = providers.send("recipient@yahoo.com", "Summary", "Hello", "run/step",
+                new WorkflowConnections.Access(connection, "saved-test-key"));
+        assertThat(resend.succeeded()).isTrue();
+        assertThat(resend.output()).contains("Accepted by Resend", "resend-receipt");
     }
 }

@@ -49,6 +49,7 @@ import org.springframework.mock.http.client.MockClientHttpResponse;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.util.UriComponentsBuilder;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -66,6 +67,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
         "flowforge.workflow.openai-key=test-openai", "flowforge.workflow.openai-model=test-summary-model",
         "flowforge.workflow.resend-key=", "flowforge.workflow.resend-fallback-key=test-resend",
         "flowforge.workflow.email-from=workflow@example.com",
+        "flowforge.mail.gmail-client-id=test-gmail-client", "flowforge.mail.gmail-client-secret=test-gmail-secret",
         "management.server.port=0", "management.tracing.sampling.probability=1.0"
 })
 class ExecutionAccessTest {
@@ -586,6 +588,75 @@ class ExecutionAccessTest {
     }
 
     @Test
+    void gmailConnectionsRequireOwnerConsentAndRunWithTheConnectedSender() throws Exception {
+        providerRequests.clear();
+        var owner = authenticated("Gmail Connection Owner");
+        var other = authenticated("Different Gmail Owner");
+        String root = "/api/connections";
+        String start = root + "/gmail/start";
+        String callback = root + "/gmail/callback?code=first&state=";
+        assertThat(owner.json("GET", root, null, 200).path("gmailConfigured").asBoolean()).isTrue();
+        assertThat(owner.request("POST", root, Map.of("kind", "GMAIL", "scope", "fake@gmail.com", "name", "Fake", "key", "fake-refresh"), null)
+                .statusCode()).isEqualTo(400);
+        String authorizationUrl = owner.json("POST", start, null, 200).path("authorizationUrl").asText();
+        var params = UriComponentsBuilder.fromUriString(authorizationUrl).build().getQueryParams();
+        String state = params.getFirst("state");
+        assertThat(authorizationUrl).startsWith("https://accounts.google.com/o/oauth2/v2/auth?");
+        assertThat(params.getFirst("code_challenge_method")).isEqualTo("S256");
+        assertThat(other.request("GET", callback + state, null, null).headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=expired"));
+        assertThat(owner.request("GET", callback + "wrong-state", null, null).headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=expired"));
+        assertThat(owner.request("GET", callback + state, null, null).headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=connected"));
+        assertThat(owner.request("GET", callback + state, null, null).headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=expired"));
+
+        var connection = owner.json("GET", root, null, 200).path("items").get(0);
+        String id = connection.path("id").asText();
+        assertThat(connection.path("kind").asText()).isEqualTo("GMAIL");
+        assertThat(connection.path("scope").asText()).isEqualTo("first-sender@gmail.com");
+        assertThat(connection.toString()).doesNotContain("refresh-first");
+        assertThat(new String(jdbc.sql("SELECT encrypted_key FROM workflow_connections WHERE id = :id")
+                .param("id", UUID.fromString(id)).query(byte[].class).single(), StandardCharsets.ISO_8859_1)).doesNotContain("refresh-first");
+        assertThat(other.json("GET", root, null, 200).path("items").size()).isZero();
+        assertThat(other.request("POST", root + "/" + id + "/test", Map.of("recipient", "recipient@yahoo.com"), null).statusCode()).isEqualTo(404);
+        assertThat(other.request("POST", start + "?connectionId=" + id, null, null).statusCode()).isEqualTo(404);
+        assertThat(owner.request("PUT", root + "/" + id + "/key", Map.of("key", "fake-refresh"), null).statusCode()).isEqualTo(400);
+
+        // Reconnecting the same verified Gmail keeps all approved workflow references intact.
+        String reconnectStart = start + "?connectionId=" + id;
+        String wrongUrl = owner.json("POST", reconnectStart, null, 200).path("authorizationUrl").asText();
+        String wrongState = UriComponentsBuilder.fromUriString(wrongUrl).build().getQueryParams().getFirst("state");
+        assertThat(owner.request("GET", root + "/gmail/callback?code=second&state=" + wrongState, null, null)
+                .headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=wrong-account"));
+        String reconnectUrl = owner.json("POST", reconnectStart, null, 200).path("authorizationUrl").asText();
+        String reconnectState = UriComponentsBuilder.fromUriString(reconnectUrl).build().getQueryParams().getFirst("state");
+        assertThat(owner.request("GET", callback + reconnectState, null, null).headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=connected"));
+        assertThat(owner.json("GET", root, null, 200).path("items").size()).isEqualTo(1);
+        assertThat(owner.json("GET", root, null, 200).path("items").get(0).path("id").asText()).isEqualTo(id);
+
+        String secondUrl = other.json("POST", start, null, 200).path("authorizationUrl").asText();
+        String secondState = UriComponentsBuilder.fromUriString(secondUrl).build().getQueryParams().getFirst("state");
+        assertThat(other.request("GET", root + "/gmail/callback?code=second&state=" + secondState, null, null)
+                .headers().firstValue("Location")).hasValueSatisfying(value -> assertThat(value).endsWith("gmail=connected"));
+        var second = other.json("GET", root, null, 200).path("items").get(0);
+        assertThat(second.path("scope").asText()).isEqualTo("second-sender@gmail.com");
+        assertThat(other.json("POST", root + "/" + second.path("id").asText() + "/test", Map.of("recipient", "recipient@outlook.com"), 200)
+                .path("succeeded").asBoolean()).isTrue();
+        assertThat(providerRequests.remove().authorization()).isEqualTo("Bearer send-second");
+
+        UUID email = UUID.randomUUID();
+        var definition = Map.of("nodes", List.of(providerStep(email, "SEND_EMAIL", Map.of("name", "Send alert", "connectionId", id,
+                "message", "Workflow message", "recipient", "recipient@yahoo.com", "subject", "Alert"))), "edges", List.of());
+        String resource = "/api/workflows/" + owner.json("POST", "/api/workflows", Map.of("name", "Gmail workflow"), 201).path("id").asText();
+        String otherResource = "/api/workflows/" + other.json("POST", "/api/workflows", Map.of("name", "Other workflow"), 201).path("id").asText();
+        assertThat(other.json("POST", otherResource + "/validate", definition, 200).path("valid").asBoolean()).isFalse();
+        var run = saveActivateAndRun(owner, resource, 0, definition, "SUCCEEDED");
+        assertThat(activity(run, email).path("outputPreview").asText()).contains("Accepted by Gmail");
+        assertThat(providerRequests.remove().authorization()).isEqualTo("Bearer send-first");
+        assertThat(owner.request("DELETE", root + "/" + id, null, null).statusCode()).isEqualTo(204);
+        String missing = owner.json("POST", resource + "/run", null, 202).path("runId").asText();
+        assertThat(activity(await(owner, missing, "FAILED"), email).path("detail").asText()).contains("connection is unavailable");
+    }
+
+    @Test
     void manualAndScheduledRunsUseApprovedGraphsAndRouteOutcomes() throws Exception {
         Browser owner = authenticated("Execution Owner");
         Browser other = authenticated("Second Owner");
@@ -989,18 +1060,35 @@ class ExecutionAccessTest {
         @Bean RestClientCustomizer simulatedProviders(BlockingQueue<ProviderRequest> requests) {
             return builder -> builder.requestInterceptor((request, body, execution) -> {
                 var uri = request.getURI();
+                if (uri.toString().equals("https://oauth2.googleapis.com/token")) {
+                    String form = new String(body, StandardCharsets.UTF_8);
+                    String account = form.contains("code=second") || form.contains("refresh_token=refresh-second") ? "second" : "first";
+                    String response = form.contains("grant_type=authorization_code")
+                            ? "{\"access_token\":\"identity-" + account + "\",\"refresh_token\":\"refresh-" + account
+                                + "\",\"scope\":\"openid https://www.googleapis.com/auth/gmail.send\",\"expires_in\":3600}"
+                            : "{\"access_token\":\"send-" + account + "\",\"expires_in\":3600}";
+                    return providerResponse(response);
+                }
+                if (uri.toString().equals("https://openidconnect.googleapis.com/v1/userinfo")) {
+                    String account = "Bearer identity-second".equals(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)) ? "second" : "first";
+                    return providerResponse("{\"email\":\"" + account + "-sender@gmail.com\",\"email_verified\":true}");
+                }
                 var input = JSON.readTree(body);
                 String response = switch (uri.toString()) {
                     case "https://api.openai.com/v1/responses" -> completedAiResponse(input);
                     case "https://api.resend.com/emails" -> "{\"id\":\"simulated-message-id\"}";
+                    case "https://gmail.googleapis.com/gmail/v1/users/me/messages/send" -> "{\"id\":\"simulated-gmail-id\"}";
                     default -> throw new java.io.IOException("Unexpected provider request in test.");
                 };
                 requests.add(new ProviderRequest(uri, request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION),
                         request.getHeaders().getFirst("Idempotency-Key"), input));
-                var result = new MockClientHttpResponse(response.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
-                result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
-                return result;
+                return providerResponse(response);
             });
+        }
+        private static MockClientHttpResponse providerResponse(String body) {
+            var result = new MockClientHttpResponse(body.getBytes(StandardCharsets.UTF_8), HttpStatus.OK);
+            result.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return result;
         }
         private static String completedAiResponse(JsonNode input) {
             var format = input.path("text").path("format");

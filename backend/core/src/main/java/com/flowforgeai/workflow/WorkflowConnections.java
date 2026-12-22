@@ -15,6 +15,7 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
+import com.flowforgeai.mail.GmailMailSender;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -29,14 +30,16 @@ class WorkflowConnections {
     private final JdbcClient jdbc;
     private final PublicHttpActivity publicHttp;
     private final WorkflowAudit audit;
+    private final GmailMailSender gmail;
     private final SecretKeySpec encryptionKey;
     private final SecureRandom random = new SecureRandom();
 
-    WorkflowConnections(JdbcClient jdbc, PublicHttpActivity publicHttp, WorkflowAudit audit,
+    WorkflowConnections(JdbcClient jdbc, PublicHttpActivity publicHttp, WorkflowAudit audit, GmailMailSender gmail,
                         @Value("${flowforge.workflow.connections-key:}") String key) {
         this.jdbc = jdbc;
         this.publicHttp = publicHttp;
         this.audit = audit;
+        this.gmail = gmail;
         encryptionKey = key.isBlank() ? null : configuredKey(key.strip());
     }
 
@@ -55,33 +58,71 @@ class WorkflowConnections {
                 SELECT id, name, kind, scope FROM workflow_connections WHERE owner_id = :owner ORDER BY created_at DESC, id
                 """).param("owner", owner).query((rs, row) -> new Connection(rs.getObject("id", UUID.class), rs.getString("name"),
                 Kind.valueOf(rs.getString("kind")), rs.getString("scope"))).list();
-        return new ConnectionList(encryptionKey != null, entries);
+        return new ConnectionList(encryptionKey != null, entries, gmailConfigured());
+    }
+
+    boolean gmailConfigured() { return encryptionKey != null && gmail.authorizationConfigured(); }
+
+    String gmailSender(UUID owner, UUID connectionId) {
+        return lookup(owner, connectionId).filter(saved -> saved.connection().kind() == Kind.GMAIL)
+                .map(saved -> saved.connection().scope()).orElseThrow(WorkflowConnections::notFound);
     }
 
     @Transactional
     public Connection create(UUID owner, Kind kind, String name, String scope, String key) {
         requireConfiguration();
+        if (kind == Kind.GMAIL) throw badRequest("Connect Gmail through Google authorization.");
         if (name.isBlank() || name.indexOf(0) >= 0) throw badRequest("Enter a valid connection name.");
         String approvedScope = kind == Kind.API ? requireApprovedOrigin(scope) : requireSender(scope);
         var connection = new Connection(UUID.randomUUID(), name.strip(), kind, approvedScope);
+        insert(owner, connection, key);
+        return connection;
+    }
+
+    @Transactional
+    public Connection connectGmail(UUID owner, GmailMailSender.Authorization authorization, UUID reconnectId) {
+        requireConfiguration();
+        if (!gmailConfigured()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Gmail connections are not configured.");
+        // Serialize new Gmail connections for a single owner and preserve IDs on reauthorization.
+        jdbc.sql("SELECT id FROM app_users WHERE id = :owner FOR UPDATE").param("owner", owner).query(UUID.class).single();
+        var existing = jdbc.sql("""
+                SELECT id, name FROM workflow_connections WHERE owner_id = :owner AND kind = 'GMAIL' AND scope = :scope FOR UPDATE
+                """).param("owner", owner).param("scope", authorization.email())
+                .query((rs, row) -> new Connection(rs.getObject("id", UUID.class), rs.getString("name"), Kind.GMAIL, authorization.email())).optional();
+        if (reconnectId != null && existing.filter(connection -> connection.id().equals(reconnectId)).isEmpty()) throw notFound();
+        if (existing.isPresent()) {
+            var connection = existing.get();
+            updateKey(owner, connection, authorization.refreshToken());
+            return connection;
+        }
+        var connection = new Connection(UUID.randomUUID(), "Gmail", Kind.GMAIL, authorization.email());
+        insert(owner, connection, authorization.refreshToken());
+        return connection;
+    }
+
+    private void insert(UUID owner, Connection connection, String key) {
         jdbc.sql("""
                 INSERT INTO workflow_connections (id, owner_id, kind, name, scope, encrypted_key)
                 VALUES (:id, :owner, :kind, :name, :scope, :key)
-                """).param("id", connection.id()).param("owner", owner).param("kind", kind.name()).param("name", connection.name())
-                .param("scope", approvedScope).param("key", encrypt(owner, connection, key)).update();
+                """).param("id", connection.id()).param("owner", owner).param("kind", connection.kind().name()).param("name", connection.name())
+                .param("scope", connection.scope()).param("key", encrypt(owner, connection, key)).update();
         audit.connection(owner, connection.id(), connection.name(), WorkflowAudit.Action.CONNECTION_CREATED);
-        return connection;
     }
 
     @Transactional
     public void replaceKey(UUID owner, UUID id, String key) {
         requireConfiguration();
         var connection = lookup(owner, id).orElseThrow(WorkflowConnections::notFound).connection();
+        if (connection.kind() == Kind.GMAIL) throw badRequest("Reconnect Gmail through Google authorization.");
+        updateKey(owner, connection, key);
+    }
+
+    private void updateKey(UUID owner, Connection connection, String key) {
         if (jdbc.sql("UPDATE workflow_connections SET encrypted_key = :key WHERE id = :id AND owner_id = :owner")
-                .param("key", encrypt(owner, connection, key)).param("id", id).param("owner", owner).update() == 0) {
+                .param("key", encrypt(owner, connection, key)).param("id", connection.id()).param("owner", owner).update() == 0) {
             throw notFound();
         }
-        audit.connection(owner, id, connection.name(), WorkflowAudit.Action.CONNECTION_KEY_ROTATED);
+        audit.connection(owner, connection.id(), connection.name(), WorkflowAudit.Action.CONNECTION_KEY_ROTATED);
     }
 
     @Transactional
@@ -94,7 +135,8 @@ class WorkflowConnections {
     Optional<Access> forStep(UUID owner, WorkflowDefinition.Node node) {
         Kind kind = Kind.forActivity(node.type());
         if (kind == null || encryptionKey == null) return Optional.empty();
-        return lookup(owner, node.config().connectionId()).filter(saved -> saved.connection().kind() == kind)
+        return lookup(owner, node.config().connectionId()).filter(saved -> saved.connection().kind().supports(node.type()))
+                .filter(saved -> saved.connection().kind() != Kind.GMAIL || gmailConfigured())
                 .filter(saved -> kind != Kind.API || saved.connection().scope().equals(httpsOrigin(node.config().url())))
                 .flatMap(saved -> decrypt(owner, saved));
     }
@@ -186,7 +228,11 @@ class WorkflowConnections {
     private static ResponseStatusException notFound() { return new ResponseStatusException(HttpStatus.NOT_FOUND, "Connection not found."); }
 
     enum Kind {
-        API, RESEND;
+        API, RESEND, GMAIL;
+
+        boolean supports(String activity) {
+            return this == forActivity(activity) || (this == GMAIL && "SEND_EMAIL".equals(activity));
+        }
 
         static Kind forActivity(String type) {
             return switch (type) {
@@ -198,7 +244,7 @@ class WorkflowConnections {
     }
 
     record Connection(UUID id, String name, Kind kind, String scope) {}
-    record ConnectionList(boolean configured, List<Connection> items) {}
+    record ConnectionList(boolean configured, List<Connection> items, boolean gmailConfigured) {}
     record Access(Connection connection, String key) {
         @Override public String toString() { return "Connection access for " + connection.id(); }
     }

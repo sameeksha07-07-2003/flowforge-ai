@@ -4,6 +4,7 @@ import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Map;
 
+import com.flowforgeai.mail.GmailMailSender;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -23,17 +24,23 @@ class PasswordRecovery {
     private final AuthService authService;
     private final AuthProperties properties;
     private final RestClient resend;
+    private final GmailMailSender gmail;
 
     PasswordRecovery(@Qualifier("passwordRecoveryExecutor") TaskExecutor executor, Accounts accounts,
-                     AuthService authService, AuthProperties properties, RestClient.Builder resendBuilder) {
+                     AuthService authService, AuthProperties properties, RestClient.Builder resendBuilder, GmailMailSender gmail) {
         this.executor = executor;
         this.accounts = accounts;
         this.authService = authService;
         this.properties = properties;
+        this.gmail = gmail;
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(10));
         this.resend = resendBuilder.baseUrl("https://api.resend.com").requestFactory(factory).build();
+    }
+
+    boolean configured() {
+        return "gmail".equals(properties.resetProvider()) ? gmail.configured() : properties.resendResetConfigured();
     }
 
     void request(String address) {
@@ -60,12 +67,18 @@ class PasswordRecovery {
 
                         If you didn't request a reset, you can ignore this email.
                         """.formatted(link, AuthService.RESET_LIFETIME.toMinutes());
-                resend.post().uri("/emails").headers(headers -> headers.setBearerAuth(properties.resendApiKey()))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(Map.of("from", properties.resetFrom(), "to", new String[]{account.email()},
-                                "subject", "Reset your FlowForge AI password",
-                                "text", message))
-                        .retrieve().toBodilessEntity();
+                String subject = "Reset your FlowForge AI password";
+                if ("gmail".equals(properties.resetProvider())) {
+                    if (!gmail.send(account.email(), subject, message).accepted()) {
+                        LOG.warn("Password recovery email delivery failed through Gmail.");
+                    }
+                } else {
+                    resend.post().uri("/emails").headers(headers -> headers.setBearerAuth(properties.resendApiKey()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body(Map.of("from", properties.resetFrom(), "to", new String[]{account.email()},
+                                    "subject", subject, "text", message))
+                            .retrieve().toBodilessEntity();
+                }
             });
         } catch (RestClientException ex) {
             LOG.warn("Password recovery email delivery failed.");

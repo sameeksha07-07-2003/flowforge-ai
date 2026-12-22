@@ -1,21 +1,36 @@
 import { type FormEvent, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useWorkspace } from '../WorkspaceLayout'
 import { AuthError } from '../../auth/api'
-import { type ConnectionKind, type ConnectionList, type SavedConnection, connectionsApi } from './connectionsApi'
+import { type ManualConnectionKind, type ConnectionList, type SavedConnection, connectionsApi } from './connectionsApi'
 import './connections.css'
 
-const kindLabel = { API: 'API bearer token', RESEND: 'Resend email' } as const
+const kindLabel = { API: 'API bearer token', RESEND: 'Resend email', GMAIL: 'Google-authorized Gmail' } as const
 type Action = { connection: SavedConnection; mode: 'key' | 'test' }
 
 export function ConnectionsPage() {
   const { endSession } = useWorkspace()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [connections, setConnections] = useState<ConnectionList>()
-  const [kind, setKind] = useState<ConnectionKind>('API')
+  const [kind, setKind] = useState<ManualConnectionKind>('API')
   const [action, setAction] = useState<Action>()
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
+
+  useEffect(() => {
+    const result = searchParams.get('gmail')
+    if (!result) return
+    if (result === 'connected') setNotice('Gmail is connected. Select it in a Send Email activity.')
+    else if (result === 'cancelled') setError('Gmail authorization was cancelled. Connect again when ready.')
+    else if (result === 'expired') setError('Your Gmail authorization session expired. Connect again.')
+    else if (result === 'wrong-account') setError('Choose the original Gmail address to reconnect this connection.')
+    else setError('Could not connect Gmail. Check the Google consent settings and authorize email sending again.')
+    const next = new URLSearchParams(searchParams)
+    next.delete('gmail')
+    setSearchParams(next, { replace: true })
+  }, [searchParams, setSearchParams])
 
   useEffect(() => {
     const abort = new AbortController()
@@ -56,6 +71,13 @@ export function ConnectionsPage() {
     })
   }
 
+  function connectGmail(id?: string) {
+    void perform(async () => {
+      const result = await connectionsApi.connectGmail(id)
+      window.location.assign(result.authorizationUrl)
+    })
+  }
+
   function testOrRotate(event: FormEvent<HTMLFormElement>, selected: Action) {
     event.preventDefault()
     const value = String(new FormData(event.currentTarget).get('value'))
@@ -89,9 +111,16 @@ export function ConnectionsPage() {
     {notice && <div className="builder-feedback" role="status">{notice}</div>}
     {!connections && !error && <p role="status">Loading connections…</p>}
     {connections && !connections.configured && <p className="builder-feedback">Set <code>FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY</code> on the backend to use saved keys.</p>}
+    {connections?.configured && <section className="flow-connection-card flow-connection-form">
+      <h3>Connect Gmail</h3>
+      <p>Authorize a Gmail account to send workflow emails from that address. You can use a different email to sign in to FlowForge.</p>
+      <button className="workspace-button workspace-primary" type="button" disabled={busy || !connections.gmailConfigured}
+        onClick={() => connectGmail()}>Connect Gmail</button>
+      {!connections.gmailConfigured && <p className="builder-setting-hint">Gmail authorization is currently unavailable.</p>}
+    </section>}
     {connections?.configured && <form className="flow-connection-card flow-connection-form" onSubmit={create}>
       <h3>Add connection</h3>
-      <label>Connection type<select value={kind} onChange={event => setKind(event.target.value as ConnectionKind)} disabled={busy}>
+      <label>Connection type<select value={kind} onChange={event => setKind(event.target.value as ManualConnectionKind)} disabled={busy}>
         <option value="API">API bearer token</option><option value="RESEND">Resend email</option>
       </select></label>
       <label>Connection name<input name="name" required maxLength={80} disabled={busy} /></label>
@@ -106,8 +135,9 @@ export function ConnectionsPage() {
         <div className="flow-connection-actions">
           <button className="workspace-button workspace-secondary" type="button" disabled={busy || !connections.configured}
             onClick={() => setAction({ connection, mode: 'test' })}>Test</button>
-          <button className="workspace-button workspace-secondary" type="button" disabled={busy || !connections.configured}
-            onClick={() => setAction({ connection, mode: 'key' })}>Replace key</button>
+          {connection.kind === 'GMAIL' ? <button className="workspace-button workspace-secondary" type="button" disabled={busy || !connections.gmailConfigured}
+            onClick={() => connectGmail(connection.id)}>Reconnect Gmail</button> : <button className="workspace-button workspace-secondary" type="button" disabled={busy || !connections.configured}
+            onClick={() => setAction({ connection, mode: 'key' })}>Replace key</button>}
           <button className="workspace-button workspace-secondary" type="button" disabled={busy} onClick={() => remove(connection)}>Remove</button>
         </div>
       </div>
