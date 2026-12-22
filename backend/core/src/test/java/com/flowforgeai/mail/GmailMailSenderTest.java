@@ -130,6 +130,49 @@ class GmailMailSenderTest {
         assertThat(refreshes.get()).isEqualTo(2);
     }
 
+    @Test
+    void authorizesVerifiedSenderWithoutServerMailboxAndKeepsConnectedTokensSeparate() {
+        var builder = RestClient.builder().requestInterceptor((request, body, execution) -> {
+            if (TOKEN.equals(request.getURI())) {
+                String form = new String(body, StandardCharsets.UTF_8);
+                if (form.contains("grant_type=authorization_code")) {
+                    assertThat(form).contains("code=authorization-code", "code_verifier=verifier", "grant_type=authorization_code");
+                    return json(HttpStatus.OK, """
+                            {"access_token":"identity-token","refresh_token":"personal-refresh","expires_in":3600,
+                             "scope":"openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send"}
+                            """);
+                }
+                assertThat(form).contains("refresh_token=personal-refresh").doesNotContain("test-refresh");
+                return json(HttpStatus.OK, "{\"access_token\":\"personal-access\",\"expires_in\":3600}");
+            }
+            if (request.getURI().toString().equals("https://openidconnect.googleapis.com/v1/userinfo")) {
+                assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer identity-token");
+                return json(HttpStatus.OK, "{\"email\":\"Personal@gmail.com\",\"email_verified\":true}");
+            }
+            assertThat(request.getURI()).isEqualTo(SEND);
+            assertThat(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION)).isEqualTo("Bearer personal-access");
+            byte[] mime = Base64.getUrlDecoder().decode(JSON.readTree(body).path("raw").asText());
+            try {
+                var message = new MimeMessage(Session.getInstance(new Properties()), new ByteArrayInputStream(mime));
+                assertThat(message.getFrom()[0].toString()).isEqualTo("personal@gmail.com");
+                assertThat(message.getRecipients(Message.RecipientType.TO)[0].toString()).isEqualTo("recipient@yahoo.com");
+            } catch (MessagingException invalid) {
+                throw new AssertionError(invalid);
+            }
+            return json(HttpStatus.OK, "{\"id\":\"personal-receipt\"}");
+        });
+        var gmail = new GmailMailSender(builder, "test-client", "test-secret", "", "");
+        assertThat(gmail.authorizationConfigured()).isTrue();
+        assertThat(gmail.configured()).isFalse();
+        assertThat(gmail.authorizationUrl("https://example.com/api/connections/gmail/callback", "state", "challenge", null))
+                .contains("state=state", "code_challenge=challenge", "code_challenge_method=S256", "access_type=offline", "gmail.send");
+        var authorization = gmail.authorize("authorization-code", "https://example.com/api/connections/gmail/callback", "verifier");
+        assertThat(authorization.email()).isEqualTo("personal@gmail.com");
+        assertThat(authorization.toString()).doesNotContain("personal-refresh");
+        assertThat(gmail.sendFrom(authorization.email(), authorization.refreshToken(), "recipient@yahoo.com", "Test", "Hello").messageId())
+                .isEqualTo("personal-receipt");
+    }
+
     private static GmailMailSender sender(RestClient.Builder builder) {
         return new GmailMailSender(builder, "test-client", "test-secret", "test-refresh", "sender@gmail.com");
     }

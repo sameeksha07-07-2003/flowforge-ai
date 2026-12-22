@@ -267,11 +267,9 @@ class WorkflowActivityProviders {
         return switch (emailProvider) {
             case "resend" -> resendKey.isBlank() || sender.isBlank()
                     ? "Configure a Resend key and verified workflow sender to activate Send Email." : null;
-            case "gmail" -> !gmail.configured()
-                    ? "Configure the Gmail sender and OAuth credentials on the backend."
-                    : !gmailOwners.contains(owner)
-                        ? "The server Gmail sender is limited to authorized FlowForge accounts. Select a saved email connection."
-                        : null;
+            case "gmail" -> !gmailOwners.contains(owner)
+                    ? "Connect Gmail in Connections, then select your saved email connection for this activity."
+                    : !gmail.configured() ? "Configure the Gmail sender and OAuth credentials on the backend." : null;
             default -> "Set FLOWFORGE_WORKFLOW_EMAIL_PROVIDER to resend or gmail.";
         };
     }
@@ -280,15 +278,21 @@ class WorkflowActivityProviders {
         String issue = emailConfigurationIssue(owner);
         if (issue != null) return unavailable(issue);
         if ("gmail".equals(emailProvider)) {
-            var result = gmail.send(recipient, subject, message);
-            String receipt = result.accepted() ? "Accepted by Gmail. Message ID: " + result.messageId() : null;
-            return new Result(result.statusCode(), receipt, result.detail(), false, result.accepted());
+            return gmailResult(gmail.send(recipient, subject, message));
         }
         return send(recipient, subject, message, idempotencyKey, resendKey, sender);
     }
 
     Result send(String recipient, String subject, String message, String idempotencyKey, WorkflowConnections.Access access) {
+        if (access.connection().kind() == WorkflowConnections.Kind.GMAIL) {
+            return gmailResult(gmail.sendFrom(access.connection().scope(), access.key(), recipient, subject, message));
+        }
         return send(recipient, subject, message, idempotencyKey, access.key(), access.connection().scope());
+    }
+
+    private static Result gmailResult(GmailMailSender.Delivery result) {
+        String receipt = result.accepted() ? "Accepted by Gmail. Message ID: " + result.messageId() : null;
+        return new Result(result.statusCode(), receipt, result.detail(), false, result.accepted());
     }
 
     private Result send(String recipient, String subject, String message, String idempotencyKey, String key, String from) {

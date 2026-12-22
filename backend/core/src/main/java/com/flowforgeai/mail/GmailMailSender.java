@@ -6,9 +6,13 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.function.Supplier;
 
 import jakarta.mail.Message;
 import jakarta.mail.MessagingException;
@@ -24,13 +28,16 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
+import org.springframework.web.util.UriComponentsBuilder;
 import tools.jackson.databind.JsonNode;
 
-/** Sends plain-text mail using a server-authorized Gmail account and the gmail.send scope. */
+/** Authorizes Gmail connections and sends plain-text mail with the gmail.send scope. */
 @Component
 public class GmailMailSender {
+    private static final String SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send";
     private final RestClient oauth;
     private final RestClient gmail;
+    private final RestClient identity;
     private final String clientId;
     private final String clientSecret;
     private final String refreshToken;
@@ -52,10 +59,15 @@ public class GmailMailSender {
         factory.setReadTimeout(Duration.ofSeconds(15));
         oauth = builder.clone().baseUrl("https://oauth2.googleapis.com").requestFactory(factory).build();
         gmail = builder.clone().baseUrl("https://gmail.googleapis.com").requestFactory(factory).build();
+        identity = builder.clone().baseUrl("https://openidconnect.googleapis.com").requestFactory(factory).build();
+    }
+
+    public boolean authorizationConfigured() {
+        return !clientId.isBlank() && !clientSecret.isBlank();
     }
 
     public boolean configured() {
-        if (clientId.isBlank() || clientSecret.isBlank() || refreshToken.isBlank()) return false;
+        if (!authorizationConfigured() || refreshToken.isBlank()) return false;
         try {
             mailbox(sender);
             return true;
@@ -66,17 +78,72 @@ public class GmailMailSender {
 
     public Delivery send(String recipient, String subject, String message) {
         if (!configured()) return failure(null, "Configure the Gmail sender and OAuth credentials on the backend.");
+        return deliver(sender, recipient, subject, message, this::accessToken);
+    }
+
+    public Delivery sendFrom(String from, String refresh, String recipient, String subject, String message) {
+        if (!authorizationConfigured() || refresh.isBlank()) {
+            return failure(null, "Reconnect Gmail in Connections to authorize email delivery.");
+        }
+        return deliver(from, recipient, subject, message, () -> {
+            AccessToken token = refreshAccessToken(refresh);
+            return token == null ? null : token.value();
+        });
+    }
+
+    public String authorizationUrl(String redirect, String state, String challenge, String loginHint) {
+        return UriComponentsBuilder.fromUriString("https://accounts.google.com/o/oauth2/v2/auth")
+                .queryParam("client_id", clientId).queryParam("redirect_uri", redirect)
+                .queryParam("response_type", "code").queryParam("scope", "openid email " + SEND_SCOPE)
+                .queryParam("access_type", "offline").queryParam("prompt", "consent select_account")
+                .queryParam("state", state).queryParam("code_challenge", challenge)
+                .queryParamIfPresent("login_hint", Optional.ofNullable(loginHint))
+                .queryParam("code_challenge_method", "S256").build().encode().toUriString();
+    }
+
+    public Authorization authorize(String code, String redirect, String verifier) {
+        var form = clientForm();
+        form.add("grant_type", "authorization_code");
+        form.add("code", code);
+        form.add("redirect_uri", redirect);
+        form.add("code_verifier", verifier);
+        JsonNode response = oauth.post().uri("/token").contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .body(form).retrieve().body(JsonNode.class);
+        if (response == null || !Arrays.asList(response.path("scope").asText("").split("\\s+")).contains(SEND_SCOPE)) {
+            throw new IllegalArgumentException("Google did not grant Gmail sending permission.");
+        }
+        String access = response.path("access_token").asText("");
+        String refresh = response.path("refresh_token").asText("");
+        if (access.isBlank() || refresh.isBlank() || refresh.length() > 8192) {
+            throw new IllegalArgumentException("Google did not grant offline Gmail access.");
+        }
+        JsonNode profile = identity.get().uri("/v1/userinfo").headers(headers -> headers.setBearerAuth(access))
+                .retrieve().body(JsonNode.class);
+        if (profile == null || !profile.path("email_verified").asBoolean(false)) {
+            throw new IllegalArgumentException("Google did not confirm the sender address.");
+        }
+        String email = profile.path("email").asText("");
+        try {
+            mailbox(email);
+            if (email.length() > 254) throw new AddressException("Invalid sender address.");
+        } catch (AddressException invalid) {
+            throw new IllegalArgumentException("Google did not return a valid sender address.");
+        }
+        return new Authorization(email.toLowerCase(Locale.ROOT), refresh);
+    }
+
+    private Delivery deliver(String from, String recipient, String subject, String message, Supplier<String> authorization) {
 
         final String raw;
         try {
-            raw = encodeMessage(sender, recipient, subject, message);
+            raw = encodeMessage(from, recipient, subject, message);
         } catch (MessagingException | IOException invalid) {
             return failure(null, "Gmail requires a valid single recipient and a single-line subject.");
         }
 
         final String token;
         try {
-            token = accessToken();
+            token = authorization.get();
         } catch (RestClientResponseException rejected) {
             return failure(rejected.getStatusCode().value(), "Gmail authorization was rejected. Check or renew the sender authorization.");
         } catch (RestClientException unavailable) {
@@ -108,11 +175,20 @@ public class GmailMailSender {
 
     private synchronized String accessToken() {
         if (cachedToken != null && Instant.now().isBefore(cachedToken.refreshAt())) return cachedToken.value();
-        cachedToken = null;
+        cachedToken = refreshAccessToken(refreshToken);
+        return cachedToken == null ? null : cachedToken.value();
+    }
+
+    private LinkedMultiValueMap<String, String> clientForm() {
         var form = new LinkedMultiValueMap<String, String>();
         form.add("client_id", clientId);
         form.add("client_secret", clientSecret);
-        form.add("refresh_token", refreshToken);
+        return form;
+    }
+
+    private AccessToken refreshAccessToken(String refresh) {
+        var form = clientForm();
+        form.add("refresh_token", refresh);
         form.add("grant_type", "refresh_token");
         JsonNode response = oauth.post().uri("/token").contentType(MediaType.APPLICATION_FORM_URLENCODED)
                 .body(form).retrieve().body(JsonNode.class);
@@ -120,9 +196,7 @@ public class GmailMailSender {
                 || response.path("access_token").asText().isBlank()) return null;
         int lifetime = response.path("expires_in").asInt(0);
         if (lifetime <= 0) return null;
-        String value = response.path("access_token").asText();
-        cachedToken = new AccessToken(value, Instant.now().plusSeconds(Math.max(0, lifetime - 60L)));
-        return value;
+        return new AccessToken(response.path("access_token").asText(), Instant.now().plusSeconds(Math.max(0, lifetime - 60L)));
     }
 
     private synchronized void invalidate(String used) {
@@ -161,6 +235,10 @@ public class GmailMailSender {
 
     public record Delivery(Integer statusCode, String messageId, String detail) {
         public boolean accepted() { return messageId != null; }
+    }
+
+    public record Authorization(String email, String refreshToken) {
+        @Override public String toString() { return "Gmail sender authorization"; }
     }
 
     private record AccessToken(String value, Instant refreshAt) {
