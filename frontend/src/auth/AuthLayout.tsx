@@ -31,6 +31,10 @@ export function AuthLayout({ signup = false, children }: { signup?: boolean; chi
           <Link to={signup ? '/login' : '/signup'}>{signup ? 'Log in' : 'Sign Up'} <ArrowRight size={18} /></Link>
         </div>
         <div className="auth-content">{children}</div>
+        <footer className="auth-policy-links">
+          <Link to="/terms">Terms of Service</Link>
+          <Link to="/privacy">Privacy Policy</Link>
+        </footer>
       </section>
     </main>
   )
