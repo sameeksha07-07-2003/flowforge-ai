@@ -45,10 +45,10 @@ If port 5173 is occupied, pick a free port with `npm.cmd run dev -- --port 5174`
 |---|---|
 | Email and password | Sign-up stores full name, unique normalized email, an Argon2id password hash, and the accepted policy version and time. Log in, access the protected dashboard, and log out using a PostgreSQL-backed session. |
 | Google sign-in | In an OpenID Connect web client, add `http://localhost:5173/login/oauth2/code/google` as the local redirect URI. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Restart the backend. A new Google user accepts FlowForge’s policies before account creation. Starting from Login returns the user to a short consent screen after Google verifies their identity. An existing password account continues to use its existing sign-in method. Set the hosted HTTPS origin and register its corresponding redirect URI for deployment. |
-| Password recovery | Set `RESEND_API_KEY` and `FLOWFORGE_RESET_FROM` using a sender configured in Resend. Reset links expire after 30 minutes, can be used once, and revoke current sessions after a successful reset. |
+| Password recovery | Configure a Resend sender using `RESEND_API_KEY` and `FLOWFORGE_RESET_FROM`, or select Gmail as described below. Reset links expire after 30 minutes, can be used once, and revoke current sessions after a successful reset. |
 | Terms and Privacy | The default policy version is a local preview. Set the published HTTPS URLs in `FLOWFORGE_TERMS_URL` and `FLOWFORGE_PRIVACY_URL`, and set their revision in `FLOWFORGE_POLICY_VERSION` before hosting. |
 
-When Google or Resend configuration is missing, the corresponding control displays a configuration message. Use the provider dashboards for live credentials and keep them in the local environment or a hosted secret store.
+When Google sign-in or the selected email provider is missing configuration, the corresponding control displays a configuration message. Use the provider dashboards for live credentials and keep them in the local environment or a hosted secret store.
 
 The password login page prepares a CSRF token while the user enters credentials. The browser can request an account response with `includeAccount=true` on login and initialize the workspace immediately from that authenticated response. Clients that omit the field still receive HTTP 204. A direct workspace visit or refresh continues to verify the server session through `/api/auth/me`. The workflow list starts a short-lived, account-scoped builder request on hover or keyboard focus and reuses it on navigation. This avoids a redundant fetch while preserving the existing draft revision checks and ownership validation.
 
@@ -85,7 +85,7 @@ Connect `API Call → AI Summary → Send Email` with green Success arrows. In e
 
 - **AI Summary** sends the selected output preview and the optional summary instructions to the configured provider. OpenAI is the default. Set `OPENAI_API_KEY` for OpenAI. The default model is `gpt-5.4-mini` and can be overridden with `FLOWFORGE_OPENAI_MODEL`.
 - To run **AI Summary** locally, start Ollama on the same computer as the backend and download the model with `ollama pull qwen2.5:1.5b`. Set `FLOWFORGE_AI_SUMMARY_PROVIDER=ollama` and restart FlowForge. The backend uses the Ollama Responses API on `127.0.0.1:11434`. Ollama 0.13.3 or newer supports this endpoint. `FLOWFORGE_OLLAMA_MODEL` defaults to `qwen2.5:1.5b` and can point to another downloaded local model. Local inference uses the computer's resources and requires no API key.
-- **Send Email** uses Resend. Set `FLOWFORGE_WORKFLOW_EMAIL_FROM` to a sender verified in Resend and set `RESEND_API_KEY`. To use a separate key for workflow delivery, set `FLOWFORGE_WORKFLOW_RESEND_API_KEY`. Run Details records the provider's acceptance receipt. Inbox delivery is tracked by the email provider.
+- **Send Email** supports Resend by default. Set `FLOWFORGE_WORKFLOW_EMAIL_FROM` to a sender verified in Resend and set `RESEND_API_KEY`. To use a separate key for workflow delivery, set `FLOWFORGE_WORKFLOW_RESEND_API_KEY`. The server can also use an authorized Gmail sender. Run Details records the provider's acceptance receipt. Inbox delivery is tracked by the email provider.
 - Restart the backend after updating its environment. Builder validation reports missing provider configuration. Activate the saved draft after validation, then use **Run Now** to test it with a recipient you control.
 
 Connect `API Call → Data Process → Condition` to filter and route a JSON response. Choose **Source output** on each step.
@@ -135,10 +135,33 @@ $flowforgeConnectionRng.Dispose()
 
 Restart the backend, open **Connections**, and save an API bearer token for an HTTPS origin in the configured host allowlist, or save a Resend key with a verified sender. Use **Test** to run a HEAD check on the saved API origin or send a Resend test message to an inbox you control. Select the connection in an appropriate Builder step and activate the draft. Replacing a key keeps the reference in approved workflows. Removing a connection makes steps that reference it fail with a configuration error until a replacement is selected. The Builder never stores the key in a version.
 
+## Gmail delivery for the hosted demo
+
+Gmail API can send workflow messages and password recovery emails from an authorized Gmail mailbox to recipients at different email providers, including Yahoo and Outlook. The HTTPS API works with Render's free web service. Use a dedicated sender mailbox for the demo.
+
+1. Create a separate Google Cloud project for the Gmail sending integration and [enable Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com). This keeps Gmail authorization independent of the existing Google sign-in client.
+2. Configure the [Google Auth Platform](https://console.cloud.google.com/auth/overview) and create a Web application OAuth client. For a development/test project, add the sender account to the test users. Register `https://developers.google.com/oauthplayground` as a redirect URI.
+3. In the [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/), select **Use your own OAuth credentials**, enter the new client ID and secret, select offline access and authorize just `https://www.googleapis.com/auth/gmail.send` as the dedicated sender. Exchange the authorization code and save the refresh token securely. An External app in Testing normally issues a refresh token that expires after seven days for this scope. Follow [Google's OAuth verification requirements](https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification) for ongoing production use.
+4. In FlowForge, sign in as the operator whose workflows should be allowed to use the server mailbox. Open `/api/auth/me` at the same frontend origin and copy the account `id`. Configure the following backend environment values directly in Render, or in your private local/deployment env file.
+
+   ```dotenv
+   FLOWFORGE_GMAIL_CLIENT_ID=<Gmail OAuth client ID>
+   FLOWFORGE_GMAIL_CLIENT_SECRET=<Gmail OAuth client secret>
+   FLOWFORGE_GMAIL_REFRESH_TOKEN=<refresh token>
+   FLOWFORGE_GMAIL_FROM=<authorized Gmail address>
+   FLOWFORGE_WORKFLOW_EMAIL_PROVIDER=gmail
+   FLOWFORGE_WORKFLOW_GMAIL_OWNER_IDS=<operator account UUID>
+   FLOWFORGE_PASSWORD_RESET_EMAIL_PROVIDER=gmail
+   ```
+
+The two provider selections are independent and default to Resend. The Gmail owner list accepts comma-separated account UUIDs and is checked during workflow validation and execution. Authorize only accounts permitted to send custom workflow mail from the server mailbox. Other users can use their own saved Resend connections. Password recovery sends the fixed reset message to eligible password accounts regardless of recipient domain. All credentials remain on the backend. The server refreshes access tokens as needed, and interrupted or unconfirmed email sends are never automatically replayed.
+
+After restarting the backend, use **Use server settings** on a Send Email step and test delivery to an inbox you control outside Gmail. Test password recovery with a registered email/password account and verify the 30-minute reset link works once.
+
 ## Verify
 
 - In `frontend`, run `npm.cmd run build` to type-check and build the production UI.
-- Run the backend integration tests against a **separate test database**, with `FLOWFORGE_TEST_DB_URL`, `FLOWFORGE_TEST_DB_USER`, and `FLOWFORGE_TEST_DB_PASSWORD` set. Use `.\mvnw.cmd test` from `backend`. The tests cover account access, draft versioning, ownership, scheduled and manual execution, both outcomes, retries, cancellation, and resumption. Workflow tests simulate HTTP, OpenAI, and Resend responses.
+- Run the backend integration tests against a **separate test database**, with `FLOWFORGE_TEST_DB_URL`, `FLOWFORGE_TEST_DB_USER`, and `FLOWFORGE_TEST_DB_PASSWORD` set. Use `.\mvnw.cmd test` from `backend`. The tests cover account access, draft versioning, ownership, scheduled and manual execution, both outcomes, retries, cancellation, and resumption. Tests simulate HTTP, AI, Resend, and Gmail responses.
 - With provider credentials configured, verify live account creation/sign-in through Google and delivery of a reset message to a test inbox.
 
 JaCoCo produces line and branch coverage in `backend/core/target/site/jacoco/index.html` during `verify`. The Maven security review uses the resolved runtime dependency tree and the public [OSV database](https://google.github.io/osv.dev/api/); the frontend review uses `npm audit`. Vulnerability scans are point-in-time checks. The public HTTP activity tests reject unapproved schemes, origins, ports, local and private IPs without making external requests.

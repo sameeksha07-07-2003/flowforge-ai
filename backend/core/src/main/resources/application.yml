@@ -116,6 +116,13 @@ flowforge:
     resend-key: ${FLOWFORGE_WORKFLOW_RESEND_API_KEY:}
     resend-fallback-key: ${RESEND_API_KEY:}
     email-from: ${FLOWFORGE_WORKFLOW_EMAIL_FROM:}
+    email-provider: ${FLOWFORGE_WORKFLOW_EMAIL_PROVIDER:resend}
+    gmail-owner-ids: ${FLOWFORGE_WORKFLOW_GMAIL_OWNER_IDS:}
+  mail:
+    gmail-client-id: ${FLOWFORGE_GMAIL_CLIENT_ID:}
+    gmail-client-secret: ${FLOWFORGE_GMAIL_CLIENT_SECRET:}
+    gmail-refresh-token: ${FLOWFORGE_GMAIL_REFRESH_TOKEN:}
+    gmail-from: ${FLOWFORGE_GMAIL_FROM:}
   auth:
     trusted-client-proxies: ${FLOWFORGE_TRUSTED_CLIENT_PROXIES:}
     public-origin: ${FLOWFORGE_PUBLIC_ORIGIN:http://localhost:5173}
@@ -127,3 +134,4 @@ flowforge:
     google-client-secret: ${GOOGLE_CLIENT_SECRET:}
     resend-api-key: ${RESEND_API_KEY:}
     reset-from: ${FLOWFORGE_RESET_FROM:}
+    reset-provider: ${FLOWFORGE_PASSWORD_RESET_EMAIL_PROVIDER:resend}

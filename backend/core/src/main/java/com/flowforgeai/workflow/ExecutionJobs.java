@@ -279,7 +279,7 @@ class ExecutionJobs {
             if (parts.isEmpty()) return new Result(null, null, "No message content was available for this email.", false);
             String key = "flowforge/" + job.id() + "/" + step.id();
             String message = String.join("\n\n", parts);
-            return access == null ? providers.send(config.recipient(), config.subject(), message, key)
+            return access == null ? providers.send(job.owner(), config.recipient(), config.subject(), message, key)
                     : providers.send(config.recipient(), config.subject(), message, key, access);
         }
         return new Result(null, null, "This activity type is unavailable.", false);
