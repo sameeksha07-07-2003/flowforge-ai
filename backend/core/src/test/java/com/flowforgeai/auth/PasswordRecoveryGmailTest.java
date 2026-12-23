@@ -28,7 +28,7 @@ class PasswordRecoveryGmailTest {
         when(auth.issueReset(account)).thenReturn("test-reset-token");
         when(gmail.configured()).thenReturn(true);
         when(gmail.send(anyString(), anyString(), anyString())).thenReturn(new GmailMailSender.Delivery(200, "receipt", null));
-        var recovery = new PasswordRecovery(Runnable::run, accounts, auth, properties, RestClient.builder(), gmail);
+        var recovery = new PasswordRecovery(Runnable::run, accounts, auth, properties, RestClient.builder(), gmail, limits);
         var controller = new AuthController(auth, properties, limits, recovery, mock(GoogleAccess.class));
 
         assertThat(controller.options().passwordResetEnabled()).isTrue();
@@ -36,6 +36,11 @@ class PasswordRecoveryGmailTest {
                 .isEqualTo(202);
         verify(gmail).send(eq(account.email()), eq("Reset your FlowForge AI password"),
                 contains("http://localhost:5173/reset-password#token=test-reset-token"));
+        verify(limits).reservePasswordRecoveryEmail();
+        doThrow(new RequestLimits.EmailLimitExceeded("Recovery limit reached")).when(limits).reservePasswordRecoveryEmail();
+        assertThat(controller.forgotPassword(new AuthController.ForgotPassword(account.email())).getStatusCode().value()).isEqualTo(202);
+        verify(gmail, times(1)).send(eq(account.email()), anyString(), anyString());
+        verify(auth, times(1)).issueReset(account);
         assertThat(controller.forgotPassword(new AuthController.ForgotPassword("unknown@outlook.com")).getStatusCode().value())
                 .isEqualTo(202);
         assertThat(controller.forgotPassword(new AuthController.ForgotPassword("google-only@gmail.com")).getStatusCode().value())

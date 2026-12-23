@@ -22,7 +22,7 @@ export function ConnectionsPage() {
   useEffect(() => {
     const result = searchParams.get('gmail')
     if (!result) return
-    if (result === 'connected') setNotice('Gmail is connected. Select it in a Send Email activity.')
+    if (result === 'connected') setNotice('Gmail connection updated.')
     else if (result === 'cancelled') setError('Gmail authorization was cancelled. Connect again when ready.')
     else if (result === 'expired') setError('Your Gmail authorization session expired. Connect again.')
     else if (result === 'wrong-account') setError('Choose the original Gmail address to reconnect this connection.')
@@ -71,7 +71,7 @@ export function ConnectionsPage() {
     })
   }
 
-  function connectGmail(id?: string) {
+  function connectGmail(id: string) {
     void perform(async () => {
       const result = await connectionsApi.connectGmail(id)
       window.location.assign(result.authorizationUrl)
@@ -111,13 +111,6 @@ export function ConnectionsPage() {
     {notice && <div className="builder-feedback" role="status">{notice}</div>}
     {!connections && !error && <p role="status">Loading connections…</p>}
     {connections && !connections.configured && <p className="builder-feedback">Set <code>FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY</code> on the backend to use saved keys.</p>}
-    {connections?.configured && <section className="flow-connection-card flow-connection-form">
-      <h3>Connect Gmail</h3>
-      <p>Authorize a Gmail account to send workflow emails from that address. You can use a different email to sign in to FlowForge.</p>
-      <button className="workspace-button workspace-primary" type="button" disabled={busy || !connections.gmailConfigured}
-        onClick={() => connectGmail()}>Connect Gmail</button>
-      {!connections.gmailConfigured && <p className="builder-setting-hint">Gmail authorization is currently unavailable.</p>}
-    </section>}
     {connections?.configured && <form className="flow-connection-card flow-connection-form" onSubmit={create}>
       <h3>Add connection</h3>
       <label>Connection type<select value={kind} onChange={event => setKind(event.target.value as ManualConnectionKind)} disabled={busy}>

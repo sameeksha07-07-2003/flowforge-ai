@@ -3,21 +3,21 @@ package com.flowforgeai.workflow;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
+import com.flowforgeai.auth.RequestLimits;
 import com.flowforgeai.mail.GmailMailSender;
 import com.flowforgeai.workflow.HttpActivity.Result;
 import com.flowforgeai.workflow.WorkflowDefinition.Issue;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
@@ -54,7 +54,7 @@ class WorkflowActivityProviders {
     private final String sender;
     private final GmailMailSender gmail;
     private final String emailProvider;
-    private final Set<UUID> gmailOwners;
+    private final RequestLimits limits;
 
     WorkflowActivityProviders(RestClient.Builder builder, CloudflareWorkflowAi cloudflare,
                               @Value("${flowforge.workflow.ai-summary-provider:openai}") String summaryProvider,
@@ -67,7 +67,7 @@ class WorkflowActivityProviders {
                               @Value("${flowforge.workflow.email-from:}") String sender,
                               GmailMailSender gmail,
                               @Value("${flowforge.workflow.email-provider:resend}") String emailProvider,
-                              @Value("${flowforge.workflow.gmail-owner-ids:}") String gmailOwners) {
+                              RequestLimits limits) {
         this.summaryProvider = summaryProvider.strip().toLowerCase(Locale.ROOT);
         this.cloudflare = cloudflare;
         this.openAiKey = openAiKey.strip();
@@ -76,12 +76,7 @@ class WorkflowActivityProviders {
         this.sender = sender.strip();
         this.gmail = gmail;
         this.emailProvider = emailProvider.strip().toLowerCase(Locale.ROOT);
-        try {
-            this.gmailOwners = Arrays.stream(gmailOwners.split(",")).map(String::strip).filter(value -> !value.isEmpty())
-                    .map(UUID::fromString).collect(Collectors.toUnmodifiableSet());
-        } catch (IllegalArgumentException invalid) {
-            throw new IllegalArgumentException("FLOWFORGE_WORKFLOW_GMAIL_OWNER_IDS must contain comma-separated FlowForge account UUIDs.");
-        }
+        this.limits = limits;
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build();
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(25));
@@ -95,10 +90,10 @@ class WorkflowActivityProviders {
         }
     }
 
-    List<Issue> configurationIssues(UUID owner, WorkflowDefinition definition) {
+    List<Issue> configurationIssues(WorkflowDefinition definition) {
         var issues = new ArrayList<Issue>();
         String summaryIssue = summaryConfigurationIssue();
-        String emailIssue = emailConfigurationIssue(owner);
+        String emailIssue = emailConfigurationIssue();
         for (var node : definition.nodes()) {
             if (WorkflowDefinition.aiActivity(node.type()) && summaryIssue != null) {
                 issues.add(new Issue(node.id(), "provider", summaryIssue));
@@ -263,21 +258,26 @@ class WorkflowActivityProviders {
         };
     }
 
-    private String emailConfigurationIssue(UUID owner) {
+    private String emailConfigurationIssue() {
         return switch (emailProvider) {
             case "resend" -> resendKey.isBlank() || sender.isBlank()
                     ? "Configure a Resend key and verified workflow sender to activate Send Email." : null;
-            case "gmail" -> !gmailOwners.contains(owner)
-                    ? "Connect Gmail in Connections, then select your saved email connection for this activity."
-                    : !gmail.configured() ? "Configure the Gmail sender and OAuth credentials on the backend." : null;
+            case "gmail" -> !gmail.configured() ? "FlowForge's email sender is currently unavailable. Contact the administrator." : null;
             default -> "Set FLOWFORGE_WORKFLOW_EMAIL_PROVIDER to resend or gmail.";
         };
     }
 
     Result send(UUID owner, String recipient, String subject, String message, String idempotencyKey) {
-        String issue = emailConfigurationIssue(owner);
+        String issue = emailConfigurationIssue();
         if (issue != null) return unavailable(issue);
         if ("gmail".equals(emailProvider)) {
+            try {
+                limits.reserveWorkflowEmail(owner, recipient);
+            } catch (RequestLimits.EmailLimitExceeded limited) {
+                return new Result(429, null, limited.getMessage(), false);
+            } catch (DataAccessException | TransactionException unavailable) {
+                return new Result(503, null, "FlowForge's email sending limits are temporarily unavailable.", false);
+            }
             return gmailResult(gmail.send(recipient, subject, message));
         }
         return send(recipient, subject, message, idempotencyKey, resendKey, sender);

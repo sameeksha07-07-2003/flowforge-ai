@@ -50,6 +50,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @EnabledIfEnvironmentVariable(named = "FLOWFORGE_TEST_DB_URL", matches = ".+")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -112,6 +113,46 @@ class AccountAccessTest {
         limits.removeExpired();
         assertThat(jdbc.sql("SELECT policy FROM request_rate_limits").query(String.class).list()).containsExactly("RESET_ACCOUNT");
         assertThat(secondReplica.acquire(policy, subject)).isZero();
+    }
+
+    @Test
+    void sharedGmailBudgetsAreAtomicAcrossAccountsAndLeaveRecoveryCapacity() throws Exception {
+        UUID owner = UUID.randomUUID();
+        for (int i = 0; i < 20; i++) limits.reserveWorkflowEmail(owner, uniqueEmail());
+        assertThatThrownBy(() -> limits.reserveWorkflowEmail(owner, uniqueEmail()))
+                .isInstanceOf(RequestLimits.EmailLimitExceeded.class).hasMessageContaining("Your daily");
+
+        String recipient = uniqueEmail();
+        List<Callable<Boolean>> attempts = new ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            attempts.add(() -> {
+                try {
+                    limits.reserveWorkflowEmail(UUID.randomUUID(), recipient);
+                    return true;
+                } catch (RequestLimits.EmailLimitExceeded limited) {
+                    assertThat(limited.getMessage()).contains("recipient");
+                    return false;
+                }
+            });
+        }
+        try (var pool = Executors.newFixedThreadPool(12)) {
+            int admitted = 0;
+            for (var result : pool.invokeAll(attempts)) if (result.get()) admitted++;
+            assertThat(admitted).isEqualTo(10);
+        }
+        assertThat(jdbc.sql("SELECT used FROM request_rate_limits WHERE policy = 'SHARED_EMAIL_WORKFLOW'")
+                .query(Integer.class).single()).isEqualTo(30);
+        assertThat(jdbc.sql("SELECT sum(used) FROM request_rate_limits WHERE policy = 'SHARED_EMAIL_ACCOUNT'")
+                .query(Long.class).single()).isEqualTo(30);
+
+        for (int i = 0; i < 70; i++) limits.reserveWorkflowEmail(UUID.randomUUID(), uniqueEmail());
+        assertThatThrownBy(() -> limits.reserveWorkflowEmail(UUID.randomUUID(), uniqueEmail()))
+                .isInstanceOf(RequestLimits.EmailLimitExceeded.class).hasMessageContaining("shared email limit");
+        assertThat(jdbc.sql("SELECT sum(used) FROM request_rate_limits WHERE policy = 'SHARED_EMAIL_ACCOUNT'")
+                .query(Long.class).single()).isEqualTo(100);
+        limits.reservePasswordRecoveryEmail();
+        assertThat(jdbc.sql("SELECT used FROM request_rate_limits WHERE policy = 'SHARED_EMAIL_RECOVERY'")
+                .query(Integer.class).single()).isEqualTo(1);
     }
 
     @Test
