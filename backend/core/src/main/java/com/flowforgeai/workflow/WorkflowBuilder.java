@@ -209,7 +209,7 @@ class WorkflowBuilder {
 
     List<Issue> activationIssues(UUID owner, WorkflowDefinition definition) {
         var issues = new java.util.ArrayList<>(definition.activationIssues());
-        issues.addAll(providers.configurationIssues(owner, definition));
+        issues.addAll(providers.configurationIssues(definition));
         for (var node : definition.nodes()) {
             if (node.config().connectionId() != null && connections.forStep(owner, node).isEmpty()) {
                 issues.add(new Issue(node.id(), "connectionId", WorkflowConnections.UNAVAILABLE));

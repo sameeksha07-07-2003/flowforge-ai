@@ -25,14 +25,16 @@ class PasswordRecovery {
     private final AuthProperties properties;
     private final RestClient resend;
     private final GmailMailSender gmail;
+    private final RequestLimits limits;
 
     PasswordRecovery(@Qualifier("passwordRecoveryExecutor") TaskExecutor executor, Accounts accounts,
-                     AuthService authService, AuthProperties properties, RestClient.Builder resendBuilder, GmailMailSender gmail) {
+                     AuthService authService, AuthProperties properties, RestClient.Builder resendBuilder, GmailMailSender gmail, RequestLimits limits) {
         this.executor = executor;
         this.accounts = accounts;
         this.authService = authService;
         this.properties = properties;
         this.gmail = gmail;
+        this.limits = limits;
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(10));
@@ -54,6 +56,7 @@ class PasswordRecovery {
     private void sendIfEligible(String email) {
         try {
             accounts.byEmail(email).filter(account -> account.passwordHash() != null).ifPresent(account -> {
+                if ("gmail".equals(properties.resetProvider())) limits.reservePasswordRecoveryEmail();
                 String token = authService.issueReset(account);
                 // A URL fragment keeps the token out of proxy request logs and Referer headers.
                 String link = properties.publicOrigin() + "/reset-password#token=" + token;
@@ -80,6 +83,8 @@ class PasswordRecovery {
                             .retrieve().toBodilessEntity();
                 }
             });
+        } catch (RequestLimits.EmailLimitExceeded limited) {
+            LOG.warn("Password recovery email budget reached.");
         } catch (RestClientException ex) {
             LOG.warn("Password recovery email delivery failed.");
         } catch (RuntimeException ex) {

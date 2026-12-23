@@ -133,30 +133,16 @@ $flowforgeConnectionRng.Dispose()
 [Convert]::ToBase64String($flowforgeConnectionBytes)
 ```
 
-Restart the backend, open **Connections**, and save an API bearer token for an HTTPS origin in the configured host allowlist, a Resend key with a verified sender, or authorize a Gmail account using the setup below. Use **Test** to run a HEAD check on the saved API origin or send a test message to an inbox you control. Select the connection in an appropriate Builder step and activate the draft. Replacing a key or reconnecting the same Gmail address keeps the reference in approved workflows. Removing a connection makes steps that reference it fail with a configuration error until a replacement is selected. The Builder never stores the key in a version.
+Restart the backend, open **Connections**, and save an API bearer token for an HTTPS origin in the configured host allowlist or a Resend key with a verified sender. Use **Test** to run a HEAD check on the saved API origin or send a test message to an inbox you control. Select the connection in an appropriate Builder step and activate the draft. Replacing a key or reauthorizing an existing Gmail connection keeps its reference in approved workflows. Removing a connection makes steps that reference it fail with a configuration error until a replacement is selected. The Builder never stores the key in a version.
 
 ## Gmail delivery for the hosted demo
 
-Gmail API can send workflow messages and password recovery emails from authorized Gmail mailboxes to recipients at different email providers, including Yahoo and Outlook. The HTTPS API works with Render's free web service.
-
-### Gmail connections for individual users
-
-1. Create a separate Google Cloud project for Gmail and [enable Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com). Configure the Google Auth Platform and create a Web application OAuth client. Add the scope `https://www.googleapis.com/auth/gmail.send` and the basic OpenID email identity scopes used to verify the connected sender.
-2. Register the exact redirect URI `<FLOWFORGE_PUBLIC_ORIGIN>/api/connections/gmail/callback` in that client. For example, `http://localhost:5173/api/connections/gmail/callback` for the local Vite app or the same callback path on your hosted frontend origin.
-3. Set `FLOWFORGE_GMAIL_CLIENT_ID`, `FLOWFORGE_GMAIL_CLIENT_SECRET` and `FLOWFORGE_CONNECTIONS_ENCRYPTION_KEY` in the backend environment. For a Testing project, add each Gmail account that will authorize a connection as a Google test user. External Testing refresh tokens for Gmail normally expire after seven days. Before general public use, complete [Google's sensitive-scope verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification) and [brand verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/brand-verification) with the public home page, privacy policy, and verified domain.
-4. Sign in to FlowForge with any supported email account, open **Connections → Connect Gmail**, and choose the Gmail mailbox you are authorizing. Select the saved connection on a Send Email activity. The connection uses the verified sender address returned by Google and an encrypted refresh token scoped to the FlowForge account that authorized it. Scheduled runs can use the connection while that user is offline.
-5. Use **Test** to send to an address you control. To renew authorization, connect the same Gmail address again. To disconnect, remove the connection from FlowForge and optionally revoke access in your Google Account settings.
-
-Each user can authorize their own Gmail mailbox without entering a server sender refresh token or an operator ID. A FlowForge account using another email provider can connect a separate Gmail mailbox or use a saved Resend connection.
-
-### Optional dedicated sender for password recovery and operator workflows
-
-Use a dedicated mailbox here for FlowForge's password recovery messages and, optionally, operator workflows using server settings.
+Gmail API sends workflow messages and password recovery emails from FlowForge's dedicated authorized Gmail mailbox to recipients at different email providers, including Yahoo and Outlook. The HTTPS API works with Render's free web service. Every signed-in FlowForge user can configure Send Email with a recipient, subject, and message or source output. The default sender is the platform mailbox and only the operator authorizes it in Google Cloud.
 
 1. Create a separate Google Cloud project for the Gmail sending integration and [enable Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com). This keeps Gmail authorization independent of the existing Google sign-in client.
-2. Use the Gmail OAuth client configured above, add the dedicated sender to test users for a development/test project, and register `https://developers.google.com/oauthplayground` as an additional redirect URI.
+2. Configure a Web application OAuth client, add the dedicated sender to test users for a development/test project, and register `https://developers.google.com/oauthplayground` as a redirect URI.
 3. In the [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/), select **Use your own OAuth credentials**, enter the new client ID and secret, select offline access and authorize just `https://www.googleapis.com/auth/gmail.send` as the dedicated sender. Exchange the authorization code and save the refresh token securely. An External app in Testing normally issues a refresh token that expires after seven days for this scope. Follow [Google's OAuth verification requirements](https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification) for ongoing production use.
-4. In FlowForge, sign in as the operator whose workflows should be allowed to use the server mailbox. Open `/api/auth/me` at the same frontend origin and copy the account `id`. Configure the following backend environment values directly in Render, or in your private local/deployment env file.
+4. Configure the following backend environment values directly in Render, or in your private local/deployment env file.
 
    ```dotenv
    FLOWFORGE_GMAIL_CLIENT_ID=<Gmail OAuth client ID>
@@ -164,13 +150,16 @@ Use a dedicated mailbox here for FlowForge's password recovery messages and, opt
    FLOWFORGE_GMAIL_REFRESH_TOKEN=<refresh token>
    FLOWFORGE_GMAIL_FROM=<authorized Gmail address>
    FLOWFORGE_WORKFLOW_EMAIL_PROVIDER=gmail
-   FLOWFORGE_WORKFLOW_GMAIL_OWNER_IDS=<operator account UUID>
    FLOWFORGE_PASSWORD_RESET_EMAIL_PROVIDER=gmail
    ```
 
-The two provider selections are independent and default to Resend. For password recovery alone, set the Gmail client credentials, dedicated refresh token, sender address, and `FLOWFORGE_PASSWORD_RESET_EMAIL_PROVIDER=gmail`. The Gmail owner list accepts comma-separated account UUIDs only for optional shared server workflow sending. User-connected Gmail and Resend connections operate independently of that list. Password recovery sends the fixed reset message to eligible password accounts regardless of recipient domain. All credentials remain on the backend. The server refreshes access tokens as needed, and interrupted or unconfirmed email sends are never automatically replayed.
+The two provider selections are independent and default to Resend. Password recovery sends the fixed reset message to eligible password accounts regardless of recipient domain. All credentials remain on the backend. The server refreshes access tokens as needed, and interrupted or unconfirmed email sends are never automatically replayed.
 
-After restarting the backend, use **Use server settings** on a Send Email step and test delivery to an inbox you control outside Gmail. Test password recovery with a registered email/password account and verify the 30-minute reset link works once.
+To protect the shared Gmail sender, the database reserves sending capacity before each activity attempt, across manual and scheduled executions and all worker replicas. The demo allows 20 attempts per FlowForge account, 10 attempts per recipient across all accounts, and 100 shared workflow attempts per 24-hour window. Password recovery has a separate 50-attempt budget. Exhausted budgets produce a clear activity failure and cannot be bypassed by creating another workflow or retrying a send. Only send to recipients who have agreed to receive workflow messages. Gmail also enforces its own [sending limits](https://support.google.com/mail/answer/22839).
+
+Explicitly selected saved Resend and previously authorized Gmail connections remain usable. Existing Gmail connections can be reauthorized from their saved connection item using the existing OAuth callback and `openid`, `userinfo.email`, and `gmail.send` permissions.
+
+After restarting the backend, create a Send Email workflow from two different FlowForge accounts using the default sender and test delivery to inboxes you control. Test password recovery with a registered email/password account and verify the 30-minute reset link works once.
 
 ## Verify
 
@@ -342,4 +331,4 @@ To enable hosted AI Summary, AI Extract, AI Classify, and Create with AI, add `F
 
 For hosted RabbitMQ, choose a broker that supports RabbitMQ 4.3 or newer and quorum queues, for example a compatible [CloudAMQP plan](https://www.cloudamqp.com/plans/). Save its `amqps://` URL as `SPRING_RABBITMQ_ADDRESSES` in Render and set `FLOWFORGE_WORKFLOW_RABBIT_ENABLED=true`. The worker runs in the same Render service. When Render sleeps, scheduled runs wait until the service wakes. Use the Docker deployment on an always-running host for a separate worker and schedules that must run on time.
 
-To test email in the shared demo, add a saved Resend connection from the FlowForge Connections page only to your demo account. For Resend's test sender, use the email address associated with your Resend account as the recipient.
+To test default workflow email in the shared demo, configure the dedicated Gmail sender following the Gmail delivery setup above. For a saved Resend connection using Resend's test sender, use the email address associated with that Resend account as the recipient.

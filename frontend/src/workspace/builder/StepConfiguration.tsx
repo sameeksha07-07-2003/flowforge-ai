@@ -29,12 +29,14 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
     const abort = new AbortController()
     connectionsApi.list(abort.signal).then(result => {
       if (!abort.signal.aborted) {
-        setConnections(result.items.filter(connection => connectionKind === 'API' ? connection.kind === 'API' : connection.kind === 'RESEND' || connection.kind === 'GMAIL'))
+        setConnections(result.items)
         setConnectionsError(false)
       }
     }).catch(() => { if (!abort.signal.aborted) setConnectionsError(true) })
     return () => abort.abort()
   }, [connectionKind])
+  const matchingConnections = connections.filter(connection => connectionKind === 'API' ? connection.kind === 'API'
+    : connectionKind === 'EMAIL' && (connection.kind === 'RESEND' || connection.kind === 'GMAIL'))
   const dependencies = step ? definition.edges.filter(edge => edge.to === step.id) : []
   const predecessors = definition.nodes.filter(node => node.id !== step?.id)
   const availableOutcomes = outcomes.filter(value => predecessors.some(node => stepOutcomes(node.type).includes(value)))
@@ -74,18 +76,18 @@ export function StepConfiguration({ step, definition, issues, disabled, onUpdate
         </select>
         {!sourceNodes.length && <small className="builder-setting-hint" id="builder-source-hint">Connect a Success, True, or False arrow to use that step’s output.</small>}
       </>}
-      {connectionKind && <>
-        <label htmlFor="builder-connection">Saved connection (optional)</label>
+      {(connectionKind === 'API' || (connectionKind === 'EMAIL' && (matchingConnections.length > 0 || step.config.connectionId))) && <>
+        <label htmlFor="builder-connection">{connectionKind === 'API' ? 'Saved connection (optional)' : 'Email sender'}</label>
         <select id="builder-connection" value={step.config.connectionId ?? ''} aria-invalid={!!issue('connectionId')}
           onChange={event => onUpdate({ ...step.config, connectionId: event.target.value || null })}>
-          <option value="">{connectionKind === 'API' ? 'No saved credentials' : 'Use server settings'}</option>
-          {step.config.connectionId && !connections.some(item => item.id === step.config.connectionId) &&
+          <option value="">{connectionKind === 'API' ? 'No saved credentials' : 'FlowForge AI email sender'}</option>
+          {step.config.connectionId && !matchingConnections.some(item => item.id === step.config.connectionId) &&
             <option value={step.config.connectionId}>Saved connection unavailable</option>}
-          {connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name} · {connection.scope}</option>)}
+          {matchingConnections.map(connection => <option key={connection.id} value={connection.id}>{connection.name} · {connection.scope}</option>)}
         </select>
-        {connectionKind === 'EMAIL' && <small className="builder-setting-hint">Connect your Gmail account in Connections, then select it here.</small>}
         {connectionsError && <small className="builder-setting-hint">Could not load saved connections.</small>}
       </>}
+      {connectionKind === 'EMAIL' && !step.config.connectionId && <small className="builder-setting-hint">Email will be sent by FlowForge AI.</small>}
       {step.type === 'DATA_PROCESS' && <MappingFields mappings={step.config.mappings ?? []} issue={issue}
         onChange={mappings => onUpdate({ ...step.config, mappings })} />}
       {step.type === 'CONDITION' && <ConditionFields rule={step.config.rule} issue={issue} source={sourceNodes.find(node => node.id === step.config.sourceStepId)}
